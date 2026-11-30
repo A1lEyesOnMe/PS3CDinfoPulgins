@@ -6,6 +6,7 @@
 # 工具链配置
 #------------------------------------------------------------------------------
 PREFIX      := /usr/local/ps3dev/ppu
+PORTLIBS    := /usr/local/ps3dev/portlibs/ppu
 CC          := $(PREFIX)/bin/ppu-gcc
 STRIP       := $(PREFIX)/bin/ppu-strip
 FSELF       := fself
@@ -15,14 +16,18 @@ PRX_CRT     := $(PREFIX)/powerpc64-ps3-elf/lib/lv2-sprx.o
 #------------------------------------------------------------------------------
 # 编译选项
 #------------------------------------------------------------------------------
-CFLAGS  := -std=c99 -O2 -Wall -Wextra -fno-builtin
+CFLAGS  := -std=c99 -O2 -Wall -Wextra -fno-builtin -ffunction-sections -fdata-sections
 CFLAGS  += -I./include
 CFLAGS  += -I$(PREFIX)/include
+CFLAGS  += -I$(PORTLIBS)/include
 
 LDFLAGS := -L$(PREFIX)/lib
+LDFLAGS += -L$(PORTLIBS)/lib
 LDFLAGS += -nostartfiles
 LDFLAGS += -Wl,-e,_ps3_cd_info_start
-LDFLAGS += -lhttp -lhttputil -lssl -lnet -lsysfs -lsysmodule -llv2
+LDFLAGS += -Wl,--gc-sections
+# 裸 PolarSSL TLS1.2 客户端（curl 已移除）
+LDFLAGS += -lnet -lsysfs -lsysmodule -llv2 -lpolarssl
 
 #------------------------------------------------------------------------------
 # 源文件和目标

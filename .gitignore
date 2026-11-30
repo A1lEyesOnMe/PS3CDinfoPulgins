@@ -9,11 +9,21 @@ build/
 *.elf
 *.sprx
 
-# 测试目录与主机侧测试可执行文件（不纳入版本控制）
-tests/
+# 宿主机测试可执行文件（tests/ 源码纳入版本控制）
+tests/*.exe
+tests/test_amg_slots
+tests/test_amg_cover
+tests/test_mb_pipeline
 test_formatter
 test_hook_logic
 test_json
+
+# 逆向工作区（IDA 数据库、固件解包产物，体积大且非项目源码）
+ida_work/
+
+# 本地下载缓存（体积大，按需由脚本获取）
+tarballs/
+portlibs/archives/
 
 # 编辑器
 .vscode/

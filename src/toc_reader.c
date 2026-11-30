@@ -1,10 +1,20 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+
+#ifndef HOST_TEST
 #include <ppu-lv2.h>
 #include <ppu-types.h>
 #include <lv2/syscalls.h>
+#endif
+
 #include "toc_reader.h"
+
+/*
+ * 宿主机测试（-DHOST_TEST）只编译纯逻辑部分（toc_format_query /
+ * toc_calc_discid），不依赖 LV2 syscall 与 ATAPI；toc_read 仅真机可用。
+ */
+#ifndef HOST_TEST
 
 /*
  * PSL1GHT 的 lv2syscall 宏使用 GNU 的 asm 拼写；本项目以严格 C99
@@ -98,7 +108,7 @@ static uint32_t msf_to_frames(uint8_t minute, uint8_t second,
  *
  * 每个 8 字节描述符：
  *   [2]    轨道编号（0xAA 表示 lead-out）
- *   [5..7] minute / second / frame
+ *   [5..7] 分 / 秒 / 帧（MSF 地址）
  */
 static int parse_toc_response(const uint8_t *response, size_t response_size,
                               CdromToc *toc) {
@@ -215,6 +225,8 @@ int toc_read(CdromToc *toc) {
 
     return parse_toc_response(response, sizeof(response), toc);
 }
+
+#endif /* !HOST_TEST */
 
 int toc_format_query(const CdromToc *toc, char *out, size_t out_size) {
     int written;

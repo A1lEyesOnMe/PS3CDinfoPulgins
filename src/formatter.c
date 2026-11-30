@@ -4,7 +4,7 @@
 #include "amg_response.h"
 #include "musicbrainz.h"
 
-/* Use AMG constants for buffer size validation */
+/* 缓冲区大小校验沿用 AMG 常量 */
 #define MIN_AMG_BUF_SIZE AMG_MIN_BUF_SIZE
 #define MIN_AMG_SCRATCH_SIZE AMG_MIN_SCRATCH_SIZE
 
@@ -84,4 +84,32 @@ int format_amg_response(char *buf, size_t buf_size, const CDInfo *info,
 
     return buildAmgResponse(&album, scratch, (int)scratch_size,
                             (unsigned char *)buf, (int)buf_size);
+}
+
+/*
+ * 构建 AMG 图像响应（XMB 二次取图的应答）。
+ * 完整 HTTP/1.0 报文 + 'A' 分节 + 30 槽记录（槽位 0 = JPEG）。
+ * 固件 HTTP 解析器（sub_72A4）搜 \r\n\r\n 分离头部，主体长度交给
+ * Content-Length；连接按对端关闭收尾，与我们的注入方式一致。
+ */
+int format_amg_image_response(char *buf, size_t buf_size,
+                              const unsigned char *jpeg, int jpeg_len,
+                              unsigned char *scratch, size_t scratch_size) {
+    if (!buf || !jpeg || jpeg_len <= 0 || !scratch) return -1;
+
+    int body_len = buildAmgImageResponse(jpeg, jpeg_len,
+                                         scratch, (int)scratch_size,
+                                         (unsigned char *)buf + AMG_HTTP_HEADER_MAX,
+                                         (int)buf_size - AMG_HTTP_HEADER_MAX);
+    if (body_len < 0) return -1;
+
+    int header_len = snprintf(buf, AMG_HTTP_HEADER_MAX,
+                              "HTTP/1.0 200 OK\r\n"
+                              "Content-Type: application/octet-stream\r\n"
+                              "Content-Length: %d\r\n"
+                              "Connection: close\r\n\r\n",
+                              body_len);
+    if (header_len < 0 || header_len >= AMG_HTTP_HEADER_MAX) return -1;
+
+    return header_len + body_len;
 }

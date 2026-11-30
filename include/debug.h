@@ -1,35 +1,35 @@
 #pragma once
 
 /*
- * Debug notification system for PS3 XMB
- * Shows popup messages for debugging and development
+ * PS3 XMB 调试通知系统
+ * 以弹出消息方式辅助调试与开发
  */
 
-/* Debug levels */
+/* 调试级别 */
 #define DEBUG_LEVEL_NONE    0
 #define DEBUG_LEVEL_ERROR   1
 #define DEBUG_LEVEL_INFO    2
 #define DEBUG_LEVEL_VERBOSE 3
 
-/* Initialize debug system */
+/* 初始化调试系统 */
 void debug_init(int level);
 
-/* Show XMB popup notification */
+/* 弹出 XMB 通知 */
 void debug_notify(const char *format, ...);
 
-/* Show XMB popup with icon */
+/* 弹出带图标的 XMB 通知 */
 void debug_notify_icon(const char *text, int icon_type);
 
-/* Log to file and optionally show popup */
+/* 写日志文件，可选同时弹通知 */
 void debug_log(int level, const char *format, ...);
 
-/* Get current debug level */
+/* 获取当前调试级别 */
 int debug_get_level(void);
 
-/* Set debug level */
+/* 设置调试级别 */
 void debug_set_level(int level);
 
-/* Icon types for notifications */
+/* 通知图标类型 */
 #define NOTIFY_ICON_INFO    0
 #define NOTIFY_ICON_CAUTION 1
 #define NOTIFY_ICON_FRIEND  2

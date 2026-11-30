@@ -36,3 +36,15 @@ int format_cddb_response(char *buf, size_t buf_size, const CDInfo *info);
  */
 int format_amg_response(char *buf, size_t buf_size, const CDInfo *info,
                         unsigned char *scratch, size_t scratch_size);
+
+/* AMG 图像响应用 HTTP 头上限（Content-Length 最多 5 位数，足够） */
+#define AMG_HTTP_HEADER_MAX 128
+
+/*
+ * 构建 AMG 图像响应（完整 HTTP/1.0 报文）。
+ * jpeg[jpeg_len] 之外必须紧跟一个 0x00（解码器要求 NUL 在场）。
+ * 返回报文总长（头+体），失败返回 -1。
+ */
+int format_amg_image_response(char *buf, size_t buf_size,
+                              const unsigned char *jpeg, int jpeg_len,
+                              unsigned char *scratch, size_t scratch_size);
