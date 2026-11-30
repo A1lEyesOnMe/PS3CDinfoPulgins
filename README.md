@@ -114,17 +114,17 @@ offset/size 定位。
 
 ### 构建与安装
 
-**构建**（推荐 Docker，完整工具链已封装在 `ps3dev-toolchain` 镜像）：
+**构建**（需要 ps3toolchain / PSL1GHT，以及 PolarSSL 1.3.9 portlib）：
 
 ```sh
-docker build -t ps3dev-toolchain .
-docker run --rm -v "$(pwd):/build" -w /build ps3dev-toolchain make -B
-# Git Bash 下也可以: ./docker-build.sh
+# 首次：构建 PolarSSL 并安装到 $PS3DEV/portlibs/ppu（需设置 PS3DEV/PSL1GHT）
+cd portlibs/scripts && ./015-polarssl-1.3.9.sh && cd ../..
+
+# 交叉编译
+make -B PORTLIBS=/usr/local/ps3dev/portlibs/ppu
 ```
 
-镜像内含 ps3toolchain（PPU/SPU）、PSL1GHT、裁剪版 PolarSSL 1.3.9 与裁剪版
-libnet；GNU 源码包预下载于 `tarballs/`（SHA256 已核对）。构建流程为 PPU 交叉
-编译 → 链接 `lv2-sprx.o` → strip → `sprxlinker` → `fself`。
+构建流程：PPU 交叉编译 → 链接 `lv2-sprx.o` → strip → `sprxlinker` → `fself`。
 
 **安装**：
 
@@ -133,17 +133,6 @@ libnet；GNU 源码包预下载于 `tarballs/`（SHA256 已核对）。构建流
 3. 确认 Cobra/Mamba/PS3HEN 与 PS3MAPI 已启用，重启，插入音频 CD。
 
 不要在 OFW 或无 PS3MAPI 写内存能力的环境加载。
-
-**宿主机验证**（无需 PS3 工具链）：
-
-```sh
-gcc -std=c99 -Wall -Wextra -I./include -o test_amg_slots \
-    tests/test_amg_slots.c src/amg_response.c
-gcc -std=c99 -Wall -Wextra -I./include -o test_amg_cover \
-    tests/test_amg_cover.c src/amg_response.c
-./test_amg_slots   # 槽位 22/23、轨道时长、容器偏移遍历
-./test_amg_cover   # 封面引用槽结构、四槽一致性、图像响应 slot0=JPEG
-```
 
 ### 排错
 
@@ -175,7 +164,6 @@ gcc -std=c99 -Wall -Wextra -I./include -o test_amg_cover \
 | `src/amg_response.c` | AMG 专辑/图像响应构建（纯字节操作，宿主机可测） |
 | `src/formatter.c` | CDDB 文本回退、HTTP 包装 |
 | `src/debug.c` | 日志与 VSH 通知 |
-| `tests/` | 宿主机字节级测试 |
 
 ### 致谢
 
@@ -308,17 +296,16 @@ redirect to archive.org, JPEG SOI verified).
 
 ### Build & install
 
-**Build** (Docker recommended, toolchain bundled in the `ps3dev-toolchain`
-image):
+**Build** (requires ps3toolchain / PSL1GHT and the PolarSSL 1.3.9 portlib):
 
 ```sh
-docker build -t ps3dev-toolchain .
-docker run --rm -v "$(pwd):/build" -w /build ps3dev-toolchain make -B
-# Git Bash: ./docker-build.sh
+# first time: build PolarSSL into $PS3DEV/portlibs/ppu (PS3DEV/PSL1GHT must be set)
+cd portlibs/scripts && ./015-polarssl-1.3.9.sh && cd ../..
+
+# cross-compile
+make -B PORTLIBS=/usr/local/ps3dev/portlibs/ppu
 ```
 
-The image bundles ps3toolchain (PPU/SPU), PSL1GHT, trimmed PolarSSL 1.3.9 and
-trimmed libnet; GNU tarballs pre-seeded in `tarballs/` (SHA256 verified).
 Build flow: PPU cross-compile → link `lv2-sprx.o` → strip → `sprxlinker` →
 `fself`.
 
@@ -329,16 +316,6 @@ Build flow: PPU cross-compile → link `lv2-sprx.o` → strip → `sprxlinker` �
 3. Ensure Cobra/Mamba/PS3HEN with PS3MAPI is enabled, reboot, insert a CD.
 
 Do not load on OFW or without PS3MAPI protected-memory write support.
-
-**Host-side validation**:
-
-```sh
-gcc -std=c99 -Wall -Wextra -I./include -o test_amg_slots \
-    tests/test_amg_slots.c src/amg_response.c
-gcc -std=c99 -Wall -Wextra -I./include -o test_amg_cover \
-    tests/test_amg_cover.c src/amg_response.c
-./test_amg_slots && ./test_amg_cover
-```
 
 ### Troubleshooting
 
@@ -369,7 +346,6 @@ order.
 | `src/amg_response.c` | AMG album/image response builders (pure byte ops, host-testable) |
 | `src/formatter.c` | CDDB text fallback, HTTP wrapping |
 | `src/debug.c` | logging and VSH notify |
-| `tests/` | host-side byte-level tests |
 
 ### Credits
 
