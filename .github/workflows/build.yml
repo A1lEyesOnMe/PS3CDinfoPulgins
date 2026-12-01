@@ -94,6 +94,7 @@ jobs:
           set -euo pipefail
           export PS3DK_SDK="$SDK"
           export PS3DK_TOOLBIN="$TOOLBIN"
+          export PS3DK="$SDK"
           export PS3DEV="$INSTALL/ps3dev"
           export PSL1GHT="$SDK"
           export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$TOOLBIN:$PATH"
