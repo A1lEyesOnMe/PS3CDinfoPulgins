@@ -18,6 +18,8 @@
 
 #include "ps3dk_compat.h"   /* PS3DK 原生 API 映射 */
 #include <sys/prx.h>
+#include <sys/timer.h>       /* sys_timer_usleep */
+#include <sys/ppu_thread.h>  /* sys_ppu_thread_create, SYS_PPU_THREAD_CREATE_JOINABLE */
 #include "hook_net.h"
 #include "musicbrainz.h"
 #include "amg_response.h"
