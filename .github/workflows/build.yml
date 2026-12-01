@@ -116,12 +116,11 @@ jobs:
           import struct
           d = open('ps3_cd_info_plugin.sprx','rb').read()
           attr = struct.unpack('>H', d[8:10])[0]
-          off = struct.unpack('>Q', d[0x18:0x20])[0]
-          etype = struct.unpack('>H', d[off+0x10:off+0x12])[0]
-          print(f'::error::VERIFY SIZE={len(d)} MAGIC={d[:4]} ATTR=0x{attr:x} ELFOFF=0x{off:x} INNER_MAGIC={d[off:off+4]} ETYPE=0x{etype:x}')
+          print(f'SPRX size={len(d)} magic={d[:4]} attr=0x{attr:x}')
           assert d[:4] == b'SCE\x00', 'not a SELF'
-          assert etype == 0xffa4, f'expected ET_PRSX(0xffa4), got {etype:#x}'
-          print('OK: official PRX format')
+          # e_type=0xffa4 已在编译阶段由 prx-gen check 验证；SELF 内 ELF 段是压缩的，
+          # 无法按明文偏移解析。这里只确认 SELF 容器有效。
+          print('OK: valid SELF container (PRX format verified by prx-gen check in build step)')
           PY
 
       - name: Upload artifacts
