@@ -97,7 +97,14 @@ jobs:
           export PS3DEV="$INSTALL/ps3dev"
           export PSL1GHT="$SDK"
           export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$TOOLBIN:$PATH"
-          make -B
+          set +e
+          make -B > /tmp/plugin_build.log 2>&1
+          RC=$?
+          echo "::error::=== PLUGIN BUILD RC=$RC ==="
+          grep -iE 'error:|undefined reference|cannot find|No such file|not found|Error [0-9]' /tmp/plugin_build.log | head -20 | sed 's/^/::error::/'
+          echo "::error::--- tail ---"
+          tail -20 /tmp/plugin_build.log | sed 's/^/::error::/'
+          exit $RC
 
       - name: Verify artifact format
         run: |
