@@ -50,12 +50,17 @@ static void exit_loader_thread(int code) {
 static void plugin_log(const char *msg) {
     s32 fd;
     u64 written;
-    
+    char line[256];
+    size_t n = strlen(msg);
+    if (n > sizeof(line) - 2) n = sizeof(line) - 2;
+    memcpy(line, msg, n);
+    line[n] = '\n';
+    line[n + 1] = 0;
+
     if (sysFsOpen("/dev_hdd0/tmp/cd_plugin.log",
                   SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
                   &fd, NULL, 0) == 0) {
-        sysFsWrite(fd, msg, strlen(msg), &written);
-        sysFsWrite(fd, "\n", 1, &written);
+        sysFsWrite(fd, line, n + 1, &written);
         sysFsClose(fd);
     }
 }
