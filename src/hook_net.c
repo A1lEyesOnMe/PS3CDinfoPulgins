@@ -1020,41 +1020,47 @@ static int resolve_net_export(uint32_t stub,
     const FunctionDescriptor32 *descriptor;
 
     if (!stub || !entry_out || !toc_out) return -1;
+    descriptor = (const FunctionDescriptor32 *)(uintptr_t)stub;
+    if (!descriptor->entry || !descriptor->toc) return -1;
+
+    *entry_out = (void *)(uintptr_t)descriptor->entry;
+    *toc_out = descriptor->toc;
+
 #ifdef PS3DK_BUILD
+    /* 探针：打印解析出的 entry/toc 及 entry 处前 2 条指令，验证地址合法性。
+     * recv_stub 实测指向 OPD {entry,toc,0}（entry=0x1d674, toc=0x705648）。 */
     {
-        const uint32_t *code = (const uint32_t *)(uintptr_t)stub;
-        /* 探针：把桩地址处前 3 条指令与 stub 值按 hex 打出来，确定真实布局 */
         char m[160];
         int n = 0;
-        const char *p = "resolve: stub=0x";
+        const char *p = "resolve: entry=0x";
         while (*p) m[n++] = *p++;
-        uint64_t v = (uint64_t)(uintptr_t)stub;
+        uint64_t v = (uint64_t)(uintptr_t)*entry_out;
         for (int s = 28; s >= 0; s -= 4) {
             unsigned nib = (unsigned)((v >> s) & 0xF);
             m[n++] = nib < 10 ? (char)('0' + nib) : (char)('a' + nib - 10);
         }
-        p = " code=";
+        p = " toc=0x";
         while (*p) m[n++] = *p++;
-        for (int w = 0; w < 3; ++w) {
-            uint32_t insn = code[w];
+        v = *toc_out;
+        for (int s = 28; s >= 0; s -= 4) {
+            unsigned nib = (unsigned)((v >> s) & 0xF);
+            m[n++] = nib < 10 ? (char)('0' + nib) : (char)('a' + nib - 10);
+        }
+        p = " insn=";
+        while (*p) m[n++] = *p++;
+        const uint32_t *insn = (const uint32_t *)(uintptr_t)*entry_out;
+        for (int w = 0; w < 2; ++w) {
+            uint32_t iv = insn[w];
             for (int s = 28; s >= 0; s -= 4) {
-                unsigned nib = (unsigned)((insn >> s) & 0xF);
+                unsigned nib = (unsigned)((iv >> s) & 0xF);
                 m[n++] = nib < 10 ? (char)('0' + nib) : (char)('a' + nib - 10);
             }
             m[n++] = ' ';
         }
         m[n] = 0;
         debug_trace(m);
-        return -1;  /* 探针阶段不做任何解引用 */
     }
-#else
-    descriptor = (const FunctionDescriptor32 *)(uintptr_t)stub;
 #endif
-    if (!descriptor->entry || !descriptor->toc) return -1;
-    if ((descriptor->entry >> 32) != 0) return -1;  /* 32 位地址空间 */
-
-    *entry_out = (void *)(uintptr_t)descriptor->entry;
-    *toc_out = descriptor->toc;
     return 0;
 }
 
