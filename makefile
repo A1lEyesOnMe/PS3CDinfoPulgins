@@ -21,6 +21,7 @@ ifdef PS3DK_SDK
   PRX_LD      := $(SDKLIB)/lv2-prx.ld
   PRXGEN      := $(PS3DK_TOOLBIN)/prx-gen
   MAKE_SPRX   := $(PS3DK_TOOLBIN)/make_sprx
+  FSELF       := $(PS3DK_TOOLBIN)/fself
   USE_PS3DK   := 1
 else
   PREFIX      := /usr/local/ps3dev/ppu
@@ -129,8 +130,8 @@ $(TARGET_SPRX): $(TARGET_ELF)
 	@$(PRXGEN) build $< -o module.prx --name ps3_cd_info --version 0.13
 	@echo "  CHECK   module.prx"
 	@$(PRXGEN) check module.prx
-	@echo "  SPRX    $@"
-	@$(MAKE_SPRX) module.prx $@
+	@echo "  SPRX    $@ (fSELF, attr=0x8000, Cobra-loadable)"
+	@$(FSELF) module.prx $@
 	@echo "  DONE    $@"
 	@ls -lh $@
 else
