@@ -101,10 +101,8 @@ jobs:
           set +e
           make -B > /tmp/plugin_build.log 2>&1
           RC=$?
-          echo "::error::=== PLUGIN BUILD RC=$RC, FATAL LINES ==="
-          grep -nE 'fatal error|error:' /tmp/plugin_build.log | head -25 | sed 's/^/::error::/' || true
-          echo "::error::=== FIRST 25 LINES ==="
-          head -25 /tmp/plugin_build.log | sed 's/^/::error::/'
+          echo "::error::=== PLUGIN BUILD RC=$RC, LINK ERROR CONTEXT ==="
+          sed -n '38,58p' /tmp/plugin_build.log | sed 's/^/::error::/'
           exit $RC
 
       - name: Verify artifact format
