@@ -20,7 +20,7 @@ void debug_notify(const char *format, ...);
 /* 弹出带图标的 XMB 通知 */
 void debug_notify_icon(const char *text, int icon_type);
 
-/* 写日志文件，可选同时弹通知 */
+/* 只写日志（不弹通知）；弹通知请用 debug_notify，它内部会同时记日志 */
 void debug_log(int level, const char *format, ...);
 
 /* 获取当前调试级别 */

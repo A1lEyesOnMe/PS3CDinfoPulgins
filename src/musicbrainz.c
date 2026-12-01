@@ -45,10 +45,17 @@ static uint64_t host_now_us(void) {
 #include <sysmodule/sysmodule.h>
 #include <lv2/systime.h>
 #include <lv2/system.h>
+#include <lv2/sysfs.h>
 #include <ppu-lv2.h>
 #endif
 
 #include "musicbrainz.h"
+#include "debug.h"
+
+/* 前向声明：定义在封面下载段（HOST_TEST 下为空实现） */
+static void debug_dump_response(const char *tag, const char *resp, size_t total);
+static char *find_last(const char *hay, const char *needle);
+#include "debug.h"
 
 #define SYS_TIMER_USLEEP_SYSCALL 141
 
@@ -61,7 +68,7 @@ static uint64_t host_now_us(void) {
 #define MB_HOST     "musicbrainz.org"
 #define MB_PORT     "443"
 #define MB_PATH_FMT \
-    "/ws/2/discid/%s?fmt=json&inc=artist-credits+recordings+genres&cdstubs=no"
+    "/ws/2/discid/%s?fmt=json&inc=artist-credits+genres&cdstubs=no"
 
 /* Cover Art Archive（front-250 会 307 到 archive.org，见 mb_fetch_cover） */
 #define MB_CAA_HOST "coverartarchive.org"
@@ -73,7 +80,8 @@ static uint64_t host_now_us(void) {
 /* 响应缓冲                                                              */
 /* ------------------------------------------------------------------ */
 
-#define RESPONSE_SIZE (64 * 1024)
+#define RESPONSE_SIZE (128 * 1024)  /* 两段式请求：fuzzy 轻量 ~65KB、
+                             * release 详情 ~40KB，均 <128KB */
 static char response[RESPONSE_SIZE];
 
 /* 封面下载缓冲（front-250 JPEG 典型 15~80KB，留足余量） */
@@ -102,6 +110,8 @@ static int load_module(int id) {
 
 #define MB_MIN_INTERVAL_US 1100000ULL   /* 1.1 秒 */
 
+/* 只用于 musicbrainz.org API 的匿名限流；CAA/archive.org/iTunes 等
+ * 第三方 CDN 不受此约束，调用方不要对那些主机调 mb_throttle。 */
 static uint64_t last_request_us = 0;
 
 static void mb_sleep_us(uint64_t us) {
@@ -203,6 +213,14 @@ static int lru_evict(void) {
         }
     }
     return oldest_slot;
+}
+
+int mb_cache_count(void) {
+    int n = 0;
+    for (int i = 0; i < CACHE_SIZE; i++) {
+        if (cache[i].valid) n++;
+    }
+    return n;
 }
 
 void mb_cache_put(uint32_t discid, const CDInfo *info) {
@@ -446,13 +464,18 @@ static const char *json_find_release_block(const char *json) {    const char *p 
 /* 在 [start,end) 范围内查找数值型键，如 "track-count":13 */
 static int json_find_num_in_range(const char *start, const char *end,
                                   const char *key, int *out) {
+    char needle[64];
+    int n = snprintf(needle, sizeof(needle), "\"%s\"", key);
+    if (n < 0 || (size_t)n >= sizeof(needle)) return -1;
+
     const char *p = start;
+    size_t needle_len = (size_t)n;
 
     while (p < end) {
-        const char *hit = strstr(p, key);
+        const char *hit = strstr(p, needle);
         if (!hit || hit >= end) return -1;
 
-        const char *v = hit + strlen(key);
+        const char *v = hit + needle_len;
         while (v < end && isspace((unsigned char)*v)) v++;
         if (v >= end || *v++ != ':') { p = hit + 1; continue; }
         while (v < end && isspace((unsigned char)*v)) v++;
@@ -466,16 +489,46 @@ static int json_find_num_in_range(const char *start, const char *end,
 }
 
 /*
+ * 比较两个 release 谁更适合作为本盘元数据来源。
+ *
+ * 注意：不能拿 CDDB 的 8 位 hex discid 去匹配 MusicBrainz 的
+ * media[].discs[].id——后者是 MB 自己算法的 28 字符 base64 串，
+ * 两套格式永远对不上，这一路匹配已废弃。
+ *
+ * 同一 TOC 命中的多个版本 TOC 偏移完全相同，无法区分年份；改用
+ * 发行日期选原版。优先级：① 轨道数与插入盘一致；② 发行日期更早；
+ * ③ 日期缺失排最后；④ 完全相同时保留先出现的（MBID 序）。
+ */
+static int release_is_better(const char *cand, int cand_tracks_ok,
+                             const char *best, int best_tracks_ok) {
+    if (cand_tracks_ok != best_tracks_ok) return cand_tracks_ok;
+
+    char cand_date[16] = {0}, best_date[16] = {0};
+    json_copy_string(json_toplevel_value(cand, "date"),
+                     cand_date, sizeof(cand_date));
+    json_copy_string(json_toplevel_value(best, "date"),
+                     best_date, sizeof(best_date));
+    normalize_release_date(cand_date, sizeof(cand_date));
+    normalize_release_date(best_date, sizeof(best_date));
+
+    /* 空日期排到有日期的后面，避免被字符串比较当成"最早"选中 */
+    if (cand_date[0] && !best_date[0]) return 1;
+    if (!cand_date[0]) return 0;
+
+    return strcmp(cand_date, best_date) < 0;
+}
+
+/*
  * 从 releases 数组中挑最合适的 release。
- * 同一 TOC 常匹配多个版本（再版/合辑/不同国家），固定取第一个容易显示错专辑。
- * 规则：优先选 track-count 等于实际轨道数的；否则回退第一个。
+ * 同一 TOC 常匹配多个版本（再版/合辑/不同国家），固定取第一个容易显示错专辑
+ * （GKMC 实测固定取到 2022 十周年版）。用 release_is_better 的规则择优。
  */
 static const char *json_pick_release(const char *json, int expected_tracks) {
     const char *p = json_find_release_block(json);
     if (!p) return NULL;
 
-    const char *first = NULL;
-    const char *best  = NULL;
+    const char *best = NULL;
+    int best_tracks_ok = 0;
 
     while (*p && *p != ']') {
         const char *obj = strchr(p, '{');
@@ -496,20 +549,24 @@ static const char *json_pick_release(const char *json, int expected_tracks) {
         if (depth != 0) break;   /* JSON 被截断，放弃后续 */
 
         const char *obj_end = cursor;
-        if (!first) first = obj;
-
-        if (!best && expected_tracks > 0) {
+        int tracks_ok = 0;
+        if (expected_tracks > 0) {
             int track_count = -1;
             if (json_find_num_in_range(obj, obj_end, "track-count",
                                        &track_count) == 0 &&
                 track_count == expected_tracks) {
-                best = obj;
+                tracks_ok = 1;
             }
+        }
+
+        if (!best || release_is_better(obj, tracks_ok, best, best_tracks_ok)) {
+            best = obj;
+            best_tracks_ok = tracks_ok;
         }
         p = obj_end;
     }
 
-    return best ? best : first;
+    return best;
 }
 
 static int json_get_release_str(const char *release, const char *key,
@@ -576,12 +633,13 @@ static int json_extract_artist_credit(const char *arr, char *out, size_t out_siz
 
         const char *obj_end = cursor;
         const char *name_ptr = NULL;
-        const char *search = obj_start;
-        while (1) {
-            const char *next = json_find_value(search, "name");
-            if (!next || next >= obj_end || *next != '"') break;
-            name_ptr = next + 1;
-            search = name_ptr;
+        /* artist 名必须逐层取：artist-credit[0].artist.name。
+         * 不能全局 strstr("name")——inc=genres 时 artist 对象内嵌
+         * genres[].name（键序随机），会错把风格 tag 当成艺术家。 */
+        const char *artist_val = json_toplevel_value(obj_start, "artist");
+        if (artist_val && *artist_val == '{') {
+            const char *name_v = json_toplevel_value(artist_val, "name");
+            if (name_v && *name_v == '"') name_ptr = name_v + 1;
         }
 
         if (!name_ptr) break;
@@ -910,15 +968,21 @@ int mb_query(const char *discid_str, const char *toc_query, CDInfo *out) {
         return 0;
     }
 
+    /*
+     * 请求 1（轻量）：fuzzy toc / discid 查询不带 recordings——只用来
+     * 选择 release 拿 mbid。带 recordings 的全量响应实测可超 512KB
+     * （22 个 release 全部展开），而曲目详情通过请求 2 按 mbid 精确
+     * 获取（单个 release ~40KB），彻底消除截断。
+     */
     char path[1300];
     int path_length;
     if (toc_query && toc_query[0]) {
         path_length = snprintf(path, sizeof(path),
-                "/ws/2/discid/-?fmt=json&inc=artist-credits+recordings+genres&cdstubs=no&toc=%s",
+                "/ws/2/discid/-?fmt=json&inc=genres&cdstubs=no&toc=%s",
                 toc_query);
     } else {
         path_length = snprintf(path, sizeof(path),
-                "/ws/2/discid/%s?fmt=json&inc=artist-credits+recordings+genres&cdstubs=no",
+                "/ws/2/discid/%s?fmt=json&cdstubs=no",
                 discid_str);
     }
     if (path_length < 0 || (size_t)path_length >= sizeof(path)) return -1;
@@ -930,7 +994,14 @@ int mb_query(const char *discid_str, const char *toc_query, CDInfo *out) {
     int status_code = mb_http_get(MB_HOST, path, response, sizeof(response), &total);
 
     /* 503 = 触发限流：等 2 秒重试一次 */
-    if (status_code == MB_HTTP_SERVICE_UNAVAILABLE) {
+    /*
+     * 503 重试 2 次（实测 MB 全局 busy 窗口可超 60 秒，单次重试命中率低）。
+     * 时间预算：worker 是后台线程，2+2+2 秒重试不影响 recv 的 12 秒等待上限
+     * 太多；依然全部失败则放行原始响应，XMB 走无元数据路径。
+     */
+    for (int retry = 0;
+         status_code == MB_HTTP_SERVICE_UNAVAILABLE && retry < 2;
+         retry++) {
         mb_sleep_us(2 * 1000 * 1000);
         last_request_us = sysGetSystemTime();
         status_code = mb_http_get(MB_HOST, path, response, sizeof(response), &total);
@@ -944,16 +1015,61 @@ int mb_query(const char *discid_str, const char *toc_query, CDInfo *out) {
 
     /* 其余非 200（含传输失败）不进负缓存——可能是暂时性故障 */
     if (status_code != MB_HTTP_OK) return -1;
+    debug_dump_response("fuzzy", response, total);
 
-    char *body = strstr(response, "\r\n\r\n");
+    /* find_last：PS3 配了 HTTP 代理时响应含双头（代理 CONNECT 应答 +
+     * 真响应），body 必须取最后一个头边界 */
+    char *body = find_last(response, "\r\n\r\n");
     if (!body) body = response;
     else body += 4;
 
     memset(out, 0, sizeof(CDInfo));
 
-    /* 从多个匹配的 release 里挑 track-count 与实际轨道数一致的 */
+    /*
+     * 步骤 1：从轻量响应里挑 track-count 与实际轨道数一致的 release，
+     * 拿它的 mbid。
+     */
     const char *release_block = json_pick_release(body,
                                                   toc_query_track_count(toc_query));
+    char picked_mbid[40] = {0};
+    if (release_block) {
+        json_get_release_str(release_block, "id", picked_mbid,
+                             sizeof(picked_mbid));
+    }
+    if (!release_block || !picked_mbid[0]) {
+        /* 200 但没有 releases/选不出：这张盘确实无元数据，进负缓存 */
+        neg_cache_add(id);
+        return -1;
+    }
+
+    /*
+     * 步骤 2：用 mbid 精确取 release 详情（inc=recordings 展开
+     * media[].tracks，单个 release 响应 ~40KB，无截断风险）。
+     */
+    mb_throttle();
+    char path2[256];
+    path_length = snprintf(path2, sizeof(path2),
+                           "/ws/2/release/%s?fmt=json&inc=artist-credits+recordings+genres",
+                           picked_mbid);
+    if (path_length < 0 || (size_t)path_length >= sizeof(path2)) return -1;
+
+    status_code = mb_http_get(MB_HOST, path2, response, sizeof(response), &total);
+    for (int retry = 0;
+         status_code == MB_HTTP_SERVICE_UNAVAILABLE && retry < 2;
+         retry++) {
+        mb_sleep_us(2 * 1000 * 1000);
+        last_request_us = sysGetSystemTime();
+        status_code = mb_http_get(MB_HOST, path2, response, sizeof(response), &total);
+    }
+    if (status_code != MB_HTTP_OK) return -1;   /* 刚选中的 release 突然不可用：按失败处理 */
+    debug_dump_response("detail", response, total);
+
+    body = find_last(response, "\r\n\r\n");
+    if (!body) body = response;
+    else body += 4;
+
+    /* release lookup 的响应顶层就是 release 对象本身 */
+    release_block = body;
     if (release_block) {
         /* 只读 release 顶层字段：media/tracks 里的同名键（艺术家 UUID、
          * 曲目 title）不能混进来。 */
@@ -979,9 +1095,6 @@ int mb_query(const char *discid_str, const char *toc_query, CDInfo *out) {
             for (int t = 0; t < out->track_count; t++) total += out->durations[t];
             out->total_duration = (total > 0 && total < 65536) ? (uint16_t)total : 0;
         }
-    } else {
-        /* 200 但没有 releases：这张盘确实无元数据，进负缓存 */
-        neg_cache_add(id);
     }
 
     out->discid = id;
@@ -1014,17 +1127,151 @@ void cdinfo_to_amg_album(const CDInfo *info, AmgAlbum *album, AmgTrack *tracks) 
 }
 
 /* ------------------------------------------------------------------ */
-/* 封面下载（Cover Art Archive）                                          */
+/* 封面下载（CAA + iTunes 回退链）                                        */
 /* ------------------------------------------------------------------ */
 
 /*
- * CAA 的 front-250 是 307 重定向到 archive.org 的存储节点，mb_http_get
- * 不跟随重定向，这里手动跟随一次。Location 一律是 https（ia*.archive.org）。
- * 非重定向状态码或没有 Location 头时，直接把首次响应当作最终结果处理。
+ * 查询词 URL 编码：空格 -> '+'，字母数字与 -._~ 保留，其余按 %XX。
+ * iTunes 的 Search API 只需这一种编码。
  */
-int mb_fetch_cover(const char *mbid, unsigned char *buf, int cap, int *out_len) {
-    /* 静态缓冲：调用方（prefetch worker）单实例，避免大缓冲压线程栈 */
-    static char http_buf[COVER_HTTP_BUF_SIZE];
+static void url_encode_term(const char *src, char *dst, size_t dst_size) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t o = 0;
+
+    for (; *src && o + 4 < dst_size; src++) {
+        unsigned char ch = (unsigned char)*src;
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' ||
+            ch == '_' || ch == '~') {
+            dst[o++] = (char)ch;
+        } else if (ch == ' ') {
+            dst[o++] = '+';
+        } else {
+            dst[o++] = '%';
+            dst[o++] = hex[ch >> 4];
+            dst[o++] = hex[ch & 0xF];
+        }
+    }
+    dst[o] = '\0';
+}
+
+/*
+ * 回退源：iTunes Search API（无需 key，mzstatic CDN 国内可达）。
+ * artist+album 搜索专辑，取首个结果的 artworkUrl100 并升到 600x600。
+ */
+
+/* 找最后一次出现的 needle——经代理的响应含双 HTTP 头（代理的
+ * CONNECT 应答 + 真响应），body 切分必须取最后一个 \r\n\r\n，
+ * 否则会把第二个 HTTP 头当成 JPEG 数据开头。 */
+static char *find_last(const char *hay, const char *needle) {
+    char *p = NULL;
+    const char *q = hay;
+    while ((q = strstr(q, needle)) != NULL) {
+        p = (char *)q;
+        q++;
+    }
+    return p;
+}
+
+static char cover_http_buf[COVER_HTTP_BUF_SIZE];  /* 封面两源共用（worker 串行） */
+
+
+/* 原始响应落盘（诊断用，VERBOSE 级）：社区用户报"解析失败"时，
+ * /dev_hdd0/tmp/ 下的原始样本是定位协议问题的关键。响应缓冲 RESPONSE_SIZE
+ * 为 128KB，足以容纳单条 release 详情，直接全量落盘——采样会丢掉中段，
+ * 恰好是定位 JSON 截断/字段错位时最需要看的部分。 */
+#ifdef HOST_TEST
+/* 宿主机：last_resp_N.txt 落盘由测试进程负责，这里空实现 */
+static void debug_dump_response(const char *tag, const char *resp, size_t total) {
+    (void)tag; (void)resp; (void)total;
+}
+#else
+static void debug_dump_response(const char *tag, const char *resp, size_t total) {
+    if (debug_get_level() < DEBUG_LEVEL_VERBOSE) return;
+
+    char fn[80];
+    snprintf(fn, sizeof(fn), "/dev_hdd0/tmp/mb_resp_%s.txt", tag);
+    int fd;
+    if (sysFsOpen(fn, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, &fd, NULL, 0) != 0)
+        return;
+    uint64_t written;
+    sysFsWrite(fd, resp, total, &written);
+    sysFsClose(fd);
+}
+#endif /* HOST_TEST */
+
+static int fetch_cover_itunes(const CDInfo *info,
+                              unsigned char *buf, int cap, int *out_len) {
+    char *http_buf = cover_http_buf;
+
+    if (!info || !info->artist[0] || !info->album[0]) return -1;
+
+    char term[256];
+    {
+        char raw[MAX_STR_LEN + MAX_STR_LEN + 2];
+        snprintf(raw, sizeof(raw), "%s %s", info->artist, info->album);
+        url_encode_term(raw, term, sizeof(term));
+    }
+
+    char path[320];
+    int path_len = snprintf(path, sizeof(path),
+                            "/search?term=%s&entity=album&limit=1", term);
+    if (path_len < 0 || (size_t)path_len >= sizeof(path)) return -1;
+
+    size_t total = 0;
+    int status_code = mb_http_get("itunes.apple.com", path, http_buf,
+                                  sizeof(http_buf), &total);
+    if (status_code != MB_HTTP_OK) return -1;
+
+    /* artworkUrl100 是模板 URL，把尺寸段换成 600x600 提高清晰度 */
+    const char *url_v = json_find_value(http_buf, "artworkUrl100");
+    if (!url_v || *url_v != '"') return -1;
+
+    char art[512];   /* artworkUrl100 实测 ~137 字符，MAX_STR_LEN(128) 会截断 */
+    if (json_copy_string(url_v, art, sizeof(art)) != 0) return -1;
+
+    char *size_seg = strstr(art, "100x100bb");
+    if (size_seg) memcpy(size_seg, "600x600bb", 9);
+
+    /* 拆 https://host/path */
+    const char *hp = art;
+    if (strncmp(hp, "https://", 8) == 0) hp += 8;
+    else if (strncmp(hp, "http://", 7) == 0) hp += 7;
+    else return -1;
+
+    char host[96];
+    const char *slash = strchr(hp, '/');
+    if (!slash || (size_t)(slash - hp) >= sizeof(host)) return -1;
+    memcpy(host, hp, (size_t)(slash - hp));
+    host[slash - hp] = '\0';
+
+    status_code = mb_http_get(host, slash, http_buf, sizeof(http_buf), &total);
+    if (status_code != MB_HTTP_OK) return -1;
+
+    char *body = find_last(http_buf, "\r\n\r\n");
+    if (!body) return -1;
+    body += 4;
+
+    int jpeg_len = (int)(total - (size_t)(body - http_buf));
+    if (jpeg_len <= 0 || jpeg_len > cap) return -1;
+    if (jpeg_len < 3 || body[0] != (char)0xFF || body[1] != (char)0xD8) {
+        return -1;   /* SOI 校验：防拿错内容 */
+    }
+
+    memcpy(buf, body, (size_t)jpeg_len);
+    *out_len = jpeg_len;
+    return 0;
+}
+
+/*
+ * CAA 的 front-250 经 307/302 跳到 archive.org 存储节点，mb_http_get
+ * 不跟随重定向，这里手动跟随（最多 3 跳）。
+ * 不调 mb_throttle：CAA/archive.org 不受 MB API 的 1 req/s 约束，
+ * 每跳都等 1.1 秒会白耗 3 秒以上。
+ * 非重定向状态码或没有 Location 头时，直接把当前响应当作最终结果处理。
+ */
+static int fetch_cover_caa(const char *mbid, unsigned char *buf, int cap, int *out_len) {
+    char *http_buf = cover_http_buf;
 
     if (!mbid || !mbid[0] || !buf || cap <= 0 || !out_len) return -1;
     if (mb_http_init() < 0) return -1;
@@ -1034,14 +1281,12 @@ int mb_fetch_cover(const char *mbid, unsigned char *buf, int cap, int *out_len) 
                                "/release/%s/front-250", mbid);
     if (path_length < 0 || (size_t)path_length >= sizeof(path)) return -1;
 
-    mb_throttle();
     size_t total = 0;
     int status_code = mb_http_get(MB_CAA_HOST, path, http_buf,
                                   sizeof(http_buf), &total);
     *out_len = 0;
 
     char location[320];
-    int have_redirect = 0;
     if (status_code == 301 || status_code == 302 ||
         status_code == 307 || status_code == 308) {
         /* 从响应头抠 Location */
@@ -1058,13 +1303,18 @@ int mb_fetch_cover(const char *mbid, unsigned char *buf, int cap, int *out_len) 
                     i++;
                 }
                 location[i] = '\0';
-                have_redirect = 1;
             }
         }
     }
 
-    if (have_redirect) {
-        /* 解析 https://host/path —— 保险起见 http:// 也按 https 连 */
+    /*
+     * 重定向链：CAA 307 -> archive.org/download -> 302 -> us.archive.org
+     * 存储节点，需要跟随两次。循环处理（上限 3 跳，防循环）。
+     */
+    int redirects = 0;
+    while ((status_code == 301 || status_code == 302 ||
+            status_code == 307 || status_code == 308) && redirects < 3) {
+        redirects++;
         const char *hp = location;
         if (strncmp(hp, "https://", 8) == 0) hp += 8;
         else if (strncmp(hp, "http://", 7) == 0) hp += 7;
@@ -1076,15 +1326,32 @@ int mb_fetch_cover(const char *mbid, unsigned char *buf, int cap, int *out_len) 
         memcpy(host, hp, (size_t)(slash - hp));
         host[slash - hp] = '\0';
 
-        mb_throttle();
         status_code = mb_http_get(host, slash, http_buf,
                                   sizeof(http_buf), &total);
+        *out_len = 0;
+
+        /* 供下一跳解析 Location */
+        char *he2 = strstr(http_buf, "\r\n\r\n");
+        char *loc2 = (he2) ? strstr(http_buf, "Location: ") : NULL;
+        if (!loc2) loc2 = strstr(http_buf, "location: ");
+        if (loc2 && he2 && loc2 < he2) {
+            loc2 += strlen("Location: ");
+            size_t i = 0;
+            while (loc2[i] && loc2[i] != '\r' && loc2[i] != '\n' &&
+                   i < sizeof(location) - 1) {
+                location[i] = loc2[i];
+                i++;
+            }
+            location[i] = '\0';
+        } else {
+            break;   /* 无 Location：当前响应即最终结果 */
+        }
     }
 
     /* 非 200 视为无封面（404 = 该 release 没有 coverart） */
     if (status_code != MB_HTTP_OK) return -1;
 
-    char *body = strstr(http_buf, "\r\n\r\n");
+    char *body = find_last(http_buf, "\r\n\r\n");
     if (!body) return -1;
     body += 4;
 
@@ -1099,4 +1366,33 @@ int mb_fetch_cover(const char *mbid, unsigned char *buf, int cap, int *out_len) 
     memcpy(buf, body, (size_t)jpeg_len);
     *out_len = jpeg_len;
     return 0;
+}
+
+/*
+ * 封面链式回退：CAA（官方数据，但 archive.org 存储节点在国内网络常不可达）
+ * -> iTunes Search（mzstatic CDN，无需 key）。
+ */
+int mb_fetch_cover(const CDInfo *info, unsigned char *buf, int cap, int *out_len) {
+    if (!info || !buf || cap <= 0 || !out_len) return -1;
+
+    /*
+     * 网络瞬态（代理节点闪断、CDN 间歇 5xx）实测约一半概率失败且重试即
+     * 成功——整条链做两轮，轮间隔 2 秒。
+     */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+            mb_sleep_us(2 * 1000 * 1000);
+        }
+
+        if (info->mbid[0] &&
+            fetch_cover_caa(info->mbid, buf, cap, out_len) == 0) {
+            return 0;
+        }
+
+        /* CAA 失败的日志由调用方（worker）统一输出 */
+        if (fetch_cover_itunes(info, buf, cap, out_len) == 0) {
+            return 0;
+        }
+    }
+    return -1;
 }

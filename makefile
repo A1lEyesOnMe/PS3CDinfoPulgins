@@ -4,14 +4,36 @@
 
 #------------------------------------------------------------------------------
 # 工具链配置
+#
+# 支持两套工具链：
+#   * PS3DK（默认，PS3DK_ROOT 已设置）：官方格式 PRX（e_type=0xffa4），
+#     可被 Cobra/官方 VSH 插件加载器加载。用 prx-gen 做后处理。
+#   * 经典 PSL1GHT（PS3DK_ROOT 未设置）：旧格式，仅本地兼容用，真机不可加载。
 #------------------------------------------------------------------------------
-PREFIX      := /usr/local/ps3dev/ppu
-PORTLIBS    := /usr/local/ps3dev/portlibs/ppu
+ifdef PS3DK_ROOT
+  # PS3DK 从 Windows SDK zip 提取的平台无关库/头/crt，配 Linux gcc16 工具链
+  # CI 已把 SDK 的 ppu/ 软链到 $PS3DEV/ps3dk/ppu，宿主工具放到 $PS3DEV/bin
+  PS3DEV      := $(PS3DK_ROOT)/ps3dev
+  PREFIX      := $(PS3DEV)/ppu
+  PORTLIBS    := $(PS3DEV)/portlibs/ppu
+  SDKINC      := $(PS3DEV)/ps3dk/ppu/include
+  SDKLIB      := $(PS3DEV)/ps3dk/ppu/lib
+  PRX_CRT     := $(SDKLIB)/lv2-prx-crt.o
+  PRX_LD      := $(SDKLIB)/lv2-prx.ld
+  PRXGEN      := $(PS3DEV)/bin/prx-gen
+  MAKE_SPRX   := $(PS3DEV)/bin/make_sprx
+  USE_PS3DK   := 1
+else
+  PREFIX      := /usr/local/ps3dev/ppu
+  PORTLIBS    := /usr/local/ps3dev/portlibs/ppu
+  PRX_CRT     := $(PREFIX)/powerpc64-ps3-elf/lib/lv2-sprx.o
+  FSELF       := fself
+  SPRXLINKER  := sprxlinker
+  USE_PS3DK   := 0
+endif
+
 CC          := $(PREFIX)/bin/ppu-gcc
 STRIP       := $(PREFIX)/bin/ppu-strip
-FSELF       := fself
-SPRXLINKER  := sprxlinker
-PRX_CRT     := $(PREFIX)/powerpc64-ps3-elf/lib/lv2-sprx.o
 
 #------------------------------------------------------------------------------
 # 编译选项
@@ -20,14 +42,24 @@ CFLAGS  := -std=c99 -O2 -Wall -Wextra -fno-builtin -ffunction-sections -fdata-se
 CFLAGS  += -I./include
 CFLAGS  += -I$(PREFIX)/include
 CFLAGS  += -I$(PORTLIBS)/include
+ifeq ($(USE_PS3DK),1)
+  CFLAGS  += -I$(SDKINC)
+endif
 
 LDFLAGS := -L$(PREFIX)/lib
 LDFLAGS += -L$(PORTLIBS)/lib
+ifeq ($(USE_PS3DK),1)
+  LDFLAGS += -L$(SDKLIB)
+endif
 LDFLAGS += -nostartfiles
-LDFLAGS += -Wl,-e,_ps3_cd_info_start
 LDFLAGS += -Wl,--gc-sections
 # 裸 PolarSSL TLS1.2 客户端（curl 已移除）
 LDFLAGS += -lnet -lsysfs -lsysmodule -llv2 -lpolarssl
+ifeq ($(USE_PS3DK),1)
+  # PS3DK：保留重定位(-q)、用官方 PRX 链接脚本；prx-gen 后处理生成 module_info
+  # -llv2prx 必须在其他库前（提供无 TLS 的线程 create/exit）
+  LDFLAGS += -Wl,-q -Wl,-T,$(PRX_LD) -llv2prx
+endif
 
 #------------------------------------------------------------------------------
 # 源文件和目标
@@ -70,22 +102,42 @@ $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c | $(BUILD_DIR)
 	@$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 # 链接.o -> .elf
+ifeq ($(USE_PS3DK),1)
+$(TARGET_ELF): $(OBJECTS)
+	@echo "  LD      $@ (PS3DK, unstripped with relocations)"
+	@$(CC) $(CFLAGS) $(PRX_CRT) $(OBJECTS) $(LDFLAGS) -o $@
+	@echo "  SIZE    $@"
+	@ls -lh $@
+else
 $(TARGET_ELF): $(OBJECTS)
 	@echo "  LD      $@"
-	@$(CC) $(CFLAGS) $(PRX_CRT) $(OBJECTS) $(LDFLAGS) -o $@
+	@$(CC) $(CFLAGS) $(PRX_CRT) $(OBJECTS) -Wl,-e,_ps3_cd_info_start $(LDFLAGS) -o $@
 	@echo "  STRIP   $@"
 	@$(STRIP) --strip-debug $@
 	@echo "  PRX     $@"
 	@$(SPRXLINKER) $@
 	@echo "  SIZE    $@"
 	@ls -lh $@
+endif
 
 # 转换.elf -> .sprx
+ifeq ($(USE_PS3DK),1)
+$(TARGET_SPRX): $(TARGET_ELF)
+	@echo "  PRXGEN  $< -> module.prx"
+	@$(PRXGEN) build $< -o module.prx --name ps3_cd_info --version 0.13
+	@echo "  CHECK   module.prx"
+	@$(PRXGEN) check module.prx
+	@echo "  SPRX    $@"
+	@$(MAKE_SPRX) module.prx $@
+	@echo "  DONE    $@"
+	@ls -lh $@
+else
 $(TARGET_SPRX): $(TARGET_ELF)
 	@echo "  FSELF   $@"
 	@$(FSELF) $(TARGET_ELF) $@
 	@echo "  DONE    $@"
 	@ls -lh $@
+endif
 
 #------------------------------------------------------------------------------
 # 清理

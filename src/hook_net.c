@@ -175,6 +175,13 @@ static unsigned char  cover_buf[COVER_MAX_SIZE];
 static volatile int   cover_len   = 0;
 static volatile int   cover_state = 0;   /* 0=未开始 1=就绪 2=失败/无 */
 
+/* 封面单槽缓存：mb_cache 已缓存元数据，这里只缓存 JPEG 本体。
+ * key 为 worker_discid，value 就在 cover_buf 里。同一张盘重复插入时
+ * 命中即跳过 3 跳网络下载；换碟时 discid 不同自然失效，无需显式清除。
+ * 只有下载成功才同步更新缓存与 cover_buf，失败不写缓存以便下次重试。 */
+static char cached_cover_discid[9] = {0};
+static int  cached_cover_len      = 0;
+
 static AmgFdState *amg_fd_slot(int sock) {
     if (sock < 0 || sock >= AMG_FD_MAX) return NULL;
     return &amg_fd_state[sock];
@@ -267,6 +274,9 @@ static void prefetch_worker(void *arg) {
         }
     }
 
+    /* 查询时快照：记录本次插碟的 discid/TOC 与缓存命中前状态 */
+    hook_net_log_status("query");
+
     if (mb_query(worker_discid, worker_toc, &info) == 0) {
         /* 先构建到 prepared_buf / cover_buf，但暂不发布（见下方作废检查） */
         response_len = format_amg_response(prepared_buf,
@@ -278,12 +288,31 @@ static void prefetch_worker(void *arg) {
                                                 sizeof(prepared_buf), &info);
         }
 
-        /* 封面：MBID 就绪才下载；结果在作废检查通过后才发布 */
+        /* 封面：MBID 就绪才下载；结果在作废检查通过后才发布。
+         * 同一张盘重复插入：命中封面缓存直接复用 cover_buf，省掉 3 跳网络。 */
         if (info.mbid[0]) {
             int clen = 0;
-            if (mb_fetch_cover(info.mbid, cover_buf,
-                               COVER_MAX_SIZE - 1, &clen) == 0) {
+            int cover_ok = 0;
+            if (cached_cover_len > 0 &&
+                memcmp(cached_cover_discid, worker_discid,
+                       sizeof(cached_cover_discid)) == 0) {
+                /* 命中：单 worker，cover_buf 仍是本盘 JPEG */
+                clen = cached_cover_len;
+                cover_ok = 1;
+                debug_log(DEBUG_LEVEL_INFO, "Cover cache hit for %s (%d bytes)",
+                          worker_discid, clen);
+                debug_notify("Cover from cache (%d KB)", clen / 1024);
+            } else if (mb_fetch_cover(&info, cover_buf,
+                                      COVER_MAX_SIZE - 1, &clen) == 0) {
                 cover_buf[clen] = 0;        /* 解码器要求 NUL 在场 */
+                memcpy(cached_cover_discid, worker_discid,
+                       sizeof(cached_cover_discid));
+                cached_cover_len = clen;
+                cover_ok = 1;
+                debug_log(DEBUG_LEVEL_INFO, "Cover cached for %s (%d bytes)",
+                          worker_discid, clen);
+            }
+            if (cover_ok) {
                 cover_bytes = clen;
                 cover_ready = 1;
             }
@@ -560,6 +589,12 @@ static int buffer_contains(const void *buf, ssize_t len, const char *needle) {
     size_t needle_len;
 
     if (!buf || !needle || len <= 0) return 0;
+    /*
+     * 目标请求都很小（CDDB 查询 ~1KB，BIN 请求含 TOC 条件段也 <16KB），
+     * 超过阈值必然不是目标——XMB 的大块数据传输（更新下载等）全部经过
+     * send hook，不做全缓冲 O(n×m) 扫描，避免可观的 CPU 开销。
+     */
+    if (len > 16 * 1024) return 0;
     needle_len = strlen(needle);
     if (needle_len == 0 || (size_t)len < needle_len) return 0;
 
@@ -629,14 +664,16 @@ static ssize_t hooked_send(int sock, const void *buf, size_t len, int flags) {
          * 回退到 XMB 自己生成的 CDDB 请求参数。
          */
         if (load_disc_query_from_drive() == 0) {
-            debug_log(DEBUG_LEVEL_INFO, "TOC read from drive: %s", current_discid);
+            debug_log(DEBUG_LEVEL_INFO, "TOC read from drive: discid=%s toc=%s",
+                      current_discid, current_toc);
             debug_notify("TOC read: %s", current_discid);
             discid_loaded = 1;
             current_cddb_socket = sock;
         } else if (parse_cddb_query(request, current_discid,
                                     sizeof(current_discid), current_toc,
                                     sizeof(current_toc)) == 0) {
-            debug_log(DEBUG_LEVEL_INFO, "TOC parsed from CDDB query: %s", current_discid);
+            debug_log(DEBUG_LEVEL_INFO, "TOC parsed from CDDB query: discid=%s toc=%s",
+                      current_discid, current_toc);
             debug_notify("TOC from query: %s", current_discid);
             discid_loaded = 1;
             current_cddb_socket = sock;
@@ -830,8 +867,13 @@ static ssize_t hooked_recv(int sock, void *buf, size_t len, int flags) {
         ((recv_func_t)&recv_trampoline_descriptor)(sock, buf, len, flags);
 
     if (ret <= 0) {
-        /* EOF/错误：回收该 fd 的 AMG 状态，避免 fd 复用时串扰 */
-        amg_conn_release(sock);
+        /*
+         * 只在对端关闭（ret==0）时回收该 fd 的 AMG 状态。
+         * 负值通常是超时/EAGAIN（XMB 可能用非阻塞或 SO_RCVTIMEO 轮询）：
+         * 此时回收会吞掉已置位的 BIN pending 和进行中的分片，导致封面
+         * 响应丢失。陈旧状态由 pending 的 5 秒 TTL 兜底过期。
+         */
+        if (ret == 0) amg_conn_release(sock);
         return ret;
     }
 
@@ -962,7 +1004,9 @@ static int write_process_memory(void *address, const void *data, size_t size) {
     s32 result;
 
     /*
-     * Cobra/Mamba/PS3HEN 的 PS3MAPI set-process-memory 能写 RX 页面。
+     * Cobra/Mamba 等 CFW 的 PS3MAPI set-process-memory 能写 RX 页面。
+     * PS3HEN 虽也提供该 opcode，但其运行时 vsh 补丁可能使 hook 目标与
+     * 本插件假设不符，故 HEN 不在支持范围内（见 README）。
      * boot_plugins.txt 本身也依赖这类 payload，因此不可用时直接拒绝
      * 安装 hook，避免普通 memcpy 触发 VSH 崩溃。
      */
@@ -988,6 +1032,27 @@ static int write_process_memory(void *address, const void *data, size_t size) {
 /*
  * 安装hook
  */
+/*
+ * 运行状态快照（诊断用）：一次日志里打全 hook 安装状态、DNS 重定向 IP、
+ * 当前 discid、元数据/封面缓存。tag 区分启动与查询时机。DNS IP 是网络
+ * 字节序（network byte order），按字节拆开打印成人可读的点分十进制。
+ */
+void hook_net_log_status(const char *tag) {
+    const unsigned char *ipb = (const unsigned char *)&dns_redirect_ip;
+    debug_log(DEBUG_LEVEL_INFO,
+              "=== status[%s]: hooks recv=%s send=%s dns=%s, dns_ip=%u.%u.%u.%u, "
+              "discid=%s, toc=%s, mb_cache=%d/%d, cover_cache=%s ===",
+              tag ? tag : "?",
+              original_recv_entry ? "OK" : "FAIL",
+              original_send_entry ? "OK" : "FAIL",
+              dns_hook_active ? "OK" : "FAIL",
+              ipb[0], ipb[1], ipb[2], ipb[3],
+              current_discid[0] ? current_discid : "(none)",
+              current_toc[0] ? current_toc : "(none)",
+              mb_cache_count(), CACHE_SIZE,
+              cached_cover_len > 0 ? "yes" : "no");
+}
+
 int hook_net_init(void) {
     const FunctionDescriptor *hooked_recv_descriptor =
         (const FunctionDescriptor *)(void *)hooked_recv;

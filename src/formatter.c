@@ -95,7 +95,9 @@ int format_amg_response(char *buf, size_t buf_size, const CDInfo *info,
 int format_amg_image_response(char *buf, size_t buf_size,
                               const unsigned char *jpeg, int jpeg_len,
                               unsigned char *scratch, size_t scratch_size) {
-    if (!buf || !jpeg || jpeg_len <= 0 || !scratch) return -1;
+    /* buf_size 必须放得下 HTTP 头，否则下面的 buf_size - HEADER_MAX 会下溢 */
+    if (!buf || !jpeg || jpeg_len <= 0 || !scratch ||
+        buf_size <= AMG_HTTP_HEADER_MAX) return -1;
 
     int body_len = buildAmgImageResponse(jpeg, jpeg_len,
                                          scratch, (int)scratch_size,

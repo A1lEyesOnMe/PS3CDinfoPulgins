@@ -42,6 +42,11 @@ CDInfo *mb_cache_get(uint32_t discid);
 void mb_cache_put(uint32_t discid, const CDInfo *info);
 
 /*
+ * 当前有效缓存槽数（诊断快照用）
+ */
+int mb_cache_count(void);
+
+/*
  * 通过disc ID查询MusicBrainz API
  * 成功把结果写入out并返回0，失败返回-1
  * discid_str: CDDB discid 或其他可用占位符字符串
@@ -56,9 +61,11 @@ int mb_query(const char *discid_str, const char *toc_query, CDInfo *out);
 void cdinfo_to_amg_album(const CDInfo *info, AmgAlbum *album, AmgTrack *tracks);
 
 /*
- * 从 Cover Art Archive 下载专辑封面到内存。
- * https://coverartarchive.org/release/<mbid>/front-250 （自动跟随一次重定向）
- * 成功返回 JPEG 字节数写入 *out_len，buf 返回 JPEG 数据；失败返回 -1。
- * 走 HTTP 时（重定向到 archive.org 的 http 地址）同样支持。
+ * 获取专辑封面，链式回退：
+ *   1) Cover Art Archive（front-250，需 mbid；archive.org 存储节点国内
+ *      网络常不可达）
+ *   2) iTunes Search API（artist+album 搜索，mzstatic CDN；无需 key）
+ * 成功返回 0，JPEG 数据写入 buf（带 NUL 尾），长度写入 *out_len；
+ * 两个源都失败返回 -1。
  */
-int mb_fetch_cover(const char *mbid, unsigned char *buf, int cap, int *out_len);
+int mb_fetch_cover(const CDInfo *info, unsigned char *buf, int cap, int *out_len);

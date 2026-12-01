@@ -11,8 +11,9 @@
  * 以保证各模块间一致。
  */
 
-/* 各槽位对应的 XMB 显示位置是真机实测得到的：给每个候选槽位写入各自的
- * 标记字符串，再从屏幕上读回：
+/* 各槽位对应的 XMB 显示位置来自上游项目 simple-cd-info（mohasi）的真机
+ * 实测：给每个候选槽位写入各自的标记字符串，再从屏幕上读回。本项目尚未
+ * 真机测试，这些结论继承自该实测成果：
  *    album 1 -> "Album"   album 4 -> "Artist"（碟图标）   album 9 -> "Genre"
  *    album 11 -> 套装唱片数
  *    track 1 -> "Track"   track 6 子串 2 -> "Artist"（曲目各界面）
@@ -249,8 +250,8 @@ int buildAmgResponse(const AmgAlbum *album, unsigned char *scratch,
     af[28] = emitI16(&a, 0);
     af[29] = emitI16(&a, 7);
 
-    /* 槽位 10/16/17/24：封面图像引用（固件容器槽，勿填文本——真机实测
-     * 文本会锁机）。coverRefId > 0 时填充，触发 XMB 二次 BIN 取图请求。 */
+    /* 槽位 10/16/17/24：封面图像引用（固件容器槽，勿填文本——上游实测
+     * 填入文本会锁机）。coverRefId > 0 时填充，触发 XMB 二次 BIN 取图请求。 */
     if (album->coverRefId > 0) {
         Field coverRef = emitCoverRef(&a);
         af[10] = coverRef;

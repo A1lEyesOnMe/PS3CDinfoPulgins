@@ -41,7 +41,7 @@ typedef struct {
      * IDA 逆向（x3_amgsdk sub_2D0C）：这四个槽是"图像引用"容器，每项
      * 解码为 {ID 字节串, 类型字节串}；XMB 拿到后会向 dmr.allmusic.com 发
      * BIN 图像请求（请求头 +0x2F=ID +0x31=类型）。0 = 全部留空，行为与
-     * 旧版本一致（真机已验证安全）。
+     * 旧版本一致（上游 simple-cd-info 已验证该留空行为安全）。
      */
     int             coverRefId;
 } AmgAlbum;

@@ -1,0 +1,123 @@
+name: Build SPRX (PS3DK)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PS3DK_VERSION: v0.31.0
+  PS3DK_RELEASE: https://github.com/FirebirdTA01/PS3DK/releases/download/v0.31.0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # PS3DK 是"官方格式构建工具 + PSL1GHT 兼容 API"。CI 上组装三件套：
+      #   1) Linux PPU 工具链 (gcc 16)  2) Linux 宿主工具 (prx-gen/make_sprx/fself)
+      #   3) Windows SDK 包 (平台无关的 PowerPC 库/头文件/crt/linker script)
+      - name: Cache PS3DK toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            /opt/ps3dk
+          key: ps3dk-${{ env.PS3DK_VERSION }}-toolchain-v1
+
+      - name: Install PS3DK toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /opt/ps3dk
+          echo "=== 1/3 Linux PPU toolchain (gcc16) ==="
+          curl -fL --retry 3 -o /tmp/ppu.tar.xz "$PS3DK_RELEASE/ps3dev-ppu.tar.xz"
+          sudo tar -xJf /tmp/ppu.tar.xz -C /opt/ps3dk
+          echo "=== 2/3 Linux host tools (prx-gen/make_sprx/fself) ==="
+          curl -fL --retry 3 -o /tmp/tools.tar.xz "$PS3DK_RELEASE/ps3-sdk-tools-${PS3DK_VERSION#v}-linux-x86_64.tar.xz"
+          sudo tar -xJf /tmp/tools.tar.xz -C /opt/ps3dk
+          echo "=== 3/3 Windows SDK (PowerPC libs/headers - platform independent) ==="
+          curl -fL --retry 3 -o /tmp/sdkwin.zip "$PS3DK_RELEASE/ps3-sdk-${PS3DK_VERSION#v}-windows-x86_64.zip"
+          sudo unzip -q /tmp/sdkwin.zip -d /opt/ps3dk
+          rm -f /tmp/ppu.tar.xz /tmp/tools.tar.xz /tmp/sdkwin.zip
+          echo "=== installed tree ==="
+          find /opt/ps3dk -maxdepth 2 -type d | sort | head -20
+
+      - name: Verify toolchain
+        run: |
+          set -euo pipefail
+          echo "--- PPU gcc ---"
+          /opt/ps3dk/ps3dev/ppu/bin/ppu-gcc --version | head -1
+          echo "--- prx-gen ---"
+          find /opt/ps3dk -name prx-gen -type f -exec {} --version \; | head -1
+          echo "--- key libs ---"
+          find /opt/ps3dk -name 'liblv2prx.a' -o -name 'lv2-prx.ld' | head -5
+
+      - name: Assemble PS3DK SDK layout
+        run: |
+          set -euo pipefail
+          SDK=$(find /opt/ps3dk -maxdepth 2 -type d -name 'ps3-sdk-*-windows-x86_64' | head -1)
+          echo "SDK=$SDK"
+          # PS3DK 布局：$PS3DEV/ps3dk/ppu 放 SDK 库/头/crt/linker script
+          mkdir -p /opt/ps3dk/ps3dev/ps3dk
+          ln -sfn "$SDK/ppu" /opt/ps3dk/ps3dev/ps3dk/ppu
+          ln -sfn "$SDK/sdk" /opt/ps3dk/ps3dev/ps3dk/sdk
+          # 宿主工具（prx-gen/make_sprx/fself）统一到 $PS3DEV/bin
+          TOOLBIN=$(dirname "$(find /opt/ps3dk -type f -name prx-gen | head -1)")
+          for t in prx-gen make_sprx fself sprxlinker make_self nidgen; do
+            [ -f "$TOOLBIN/$t" ] && ln -sfn "$TOOLBIN/$t" /opt/ps3dk/ps3dev/bin/$t
+          done
+          echo "--- layout ---"
+          ls -l /opt/ps3dk/ps3dev/ps3dk/ppu/lib/lv2-prx-crt.o
+          ls -l /opt/ps3dk/ps3dev/bin/prx-gen
+
+      - name: Build PolarSSL portlib
+        run: |
+          set -euo pipefail
+          export PS3DEV=/opt/ps3dk/ps3dev
+          export PSL1GHT=/opt/ps3dk/ps3dev/ps3dk
+          export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$PATH"
+          mkdir -p "$PS3DEV/portlibs/ppu/include" "$PS3DEV/portlibs/ppu/lib"
+          cd portlibs/scripts && ./015-polarssl-1.3.9.sh
+          echo "--- polarssl built ---"
+          ls -l "$PS3DEV/portlibs/ppu/lib/"*.a
+
+      - name: Build plugin with PS3DK toolchain
+        run: |
+          set -euo pipefail
+          export PS3DK_ROOT=/opt/ps3dk
+          export PS3DEV=/opt/ps3dk/ps3dev
+          export PSL1GHT=/opt/ps3dk/ps3dev/ps3dk
+          export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$PATH"
+          make -B
+
+      - name: Verify artifact format
+        run: |
+          set -euo pipefail
+          test -s ps3_cd_info_plugin.sprx
+          python3 - <<'PY'
+          import struct
+          d = open('ps3_cd_info_plugin.sprx','rb').read()
+          assert d[:4] == b'SCE\x00', 'not a SELF'
+          attr = struct.unpack('>H', d[8:10])[0]
+          off = struct.unpack('>Q', d[0x18:0x20])[0]
+          etype = struct.unpack('>H', d[off+0x10:off+0x12])[0]
+          print(f'SELF attr=0x{attr:x}, inner e_type=0x{etype:x}')
+          assert etype == 0xffa4, f'expected ET_PRSX(0xffa4), got {etype:#x}'
+          print('OK: official PRX format')
+          PY
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps3_cd_info_plugin
+          path: |
+            ps3_cd_info_plugin.sprx
+            ps3_cd_info_plugin.elf
+          if-no-files-found: error

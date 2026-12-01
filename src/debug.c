@@ -21,14 +21,23 @@
  * 元素 → 设置 "notify" 属性 → 发送文档；IDA 逆向自 4.93 vsh.self 的
  * sub_1496C8，经 "notify" 字符串引用定位，签名单参数 const char*）。
  *
- *   entry = 0x1496C8，toc = 0x6F5558（均为 4.93 专用值，跨固件会漂移）
+ *   entry = 0x1496C8，toc = 0x6F5558
  *
  * 调用方式与 hook_net.c 的 trampoline descriptor 相同：构造 24 字节 OPD
  * {entry, toc, 0}，函数指针指向它，编译器按 ELFv1 约定解引用。
  *
- * 这两个地址跨固件会漂移，因此只有在 /dev_flash/vsh/etc/version.txt
- * 报告 4.93 时才启用（debug_write_env_header 里置位）；其他固件仅写
- * 日志、不弹通知。多固件支持需运行时按特征/NID 定位后再扩展。
+ * 4.91 实测复用同一组地址：IDA 逆向 4.91 OFW 的 vsh.self 后，sub_1496C8
+ * 的入口、函数机器码（300 字节逐字节一致）、"notify" 字符串 vaddr、
+ * 段布局（text 0x10000 / data 0x6C0000）均与 4.93 完全相同，TOC
+ * 0x6F5558 落在 data 段同一相对位置。故 4.91 与 4.93 共用此 OPD。
+ *
+ * 4.92 未单独逆向：它处于已验证的 4.91 / 4.93 之间，推断同一段 vsh 代码
+ * 未改动、OPD 相同（用户决定按此推断启用，未在 4.92 真机上验证）。若
+ * 4.92 真机弹通知时崩溃，应立刻移除该分支并改用日志调试。
+ *
+ * 其余固件地址可能漂移，跳错会崩 VSH——只有在
+ * /dev_flash/vsh/etc/version.txt 报告 4.91 / 4.92 / 4.93 时才启用
+ * （debug_write_env_header 里置位）；其他固件仅写日志、不弹通知。
  */
 static struct {
     uint64_t entry;
@@ -42,9 +51,11 @@ static int debug_level = DEBUG_LEVEL_INFO;
 static int debug_initialized = 0;
 /* 仅当固件版本与硬编码 OPD 匹配时才允许调用 VSH notify（见文件头注释） */
 static int vsh_notify_enabled = 0;
+/* notify 并发互斥（debug_notify 的 CAS 认领位） */
+static int notify_busy = 0;
 
 /* 插件版本（环境摘要头用，随发布更新） */
-#define PLUGIN_VERSION "0.0.8"
+#define PLUGIN_VERSION "0.0.13"
 
 /*
  * 环境摘要头：每次插件启动写一次。社区反馈兼容性问题时，这份摘要
@@ -78,18 +89,37 @@ static void debug_write_env_header(void) {
     }
 
     /*
-     * notify 的 entry/toc 是 4.93 专用地址，其他固件（或地址漂移的 CFW）
-     * 跳过去会直接崩 VSH。只有版本完全匹配才启用；其余固件只写日志。
+     * notify OPD：4.93 原始逆向、4.91 已实测逆向，4.92 按夹逼推断启用
+     * （见文件头注释，未单独验证）。其他固件地址可能漂移，跳错会崩 VSH。
      */
-    vsh_notify_enabled = (strcmp(fw, "4.93") == 0);
+    vsh_notify_enabled = (strcmp(fw, "4.93") == 0 ||
+                          strcmp(fw, "4.92") == 0 ||
+                          strcmp(fw, "4.91") == 0);
 
     debug_log(DEBUG_LEVEL_INFO,
-              "=== env: plugin=%s, fw=%s, notify=%s ===",
+              "=== env: plugin=%s, fw=%s, notify=%s, level=%s ===",
               PLUGIN_VERSION, fw,
-              vsh_notify_enabled ? "enabled(4.93)" : "disabled");
+              vsh_notify_enabled ? "enabled" : "disabled",
+              debug_level >= DEBUG_LEVEL_VERBOSE ? "VERBOSE" :
+              debug_level >= DEBUG_LEVEL_INFO ? "INFO" :
+              debug_level >= DEBUG_LEVEL_ERROR ? "ERROR" : "NONE");
+}
+
+/*
+ * 运行时切 VERBOSE：/dev_hdd0/tmp/cd_plugin_verbose.txt 存在即用 VERBOSE。
+ * 真机调试无需重编译/刷 SPRX——放个空文件、重载插件即可。文件不存在时
+ * 保持调用方传入的级别（正常发布为 INFO）。
+ */
+static int debug_verbose_requested(void) {
+    sysFSStat st;
+    return (sysFsStat("/dev_hdd0/tmp/cd_plugin_verbose.txt", &st) == 0);
 }
 
 void debug_init(int level) {
+    /* 标记文件优先于传入级别，仅向上提升，不降低调用方显式设定的级别 */
+    if (debug_verbose_requested() && level < DEBUG_LEVEL_VERBOSE) {
+        level = DEBUG_LEVEL_VERBOSE;
+    }
     debug_level = level;
     debug_initialized = 1;
 
@@ -131,9 +161,14 @@ void debug_notify(const char *format, ...) {
     va_end(args);
 
     /* XMB 屏幕通知（单参数 notify 包装，OPD 见文件头注释）。
-     * 固件版本不匹配时只写日志，绝不跳硬编码地址。 */
-    if (vsh_notify_enabled) {
+     * 固件版本不匹配时只写日志，绝不跳硬编码地址。
+     * 通知会被 send/recv hook 线程与 worker 线程并发触发，而 VSH 的
+     * element 系统（包装函数内部）线程安全性未知——同一时刻只放行一个
+     * 调用，并发者跳过屏幕通知、仅写日志，避免撞坏 XMB。 */
+    if (vsh_notify_enabled &&
+        __sync_bool_compare_and_swap(&notify_busy, 0, 1)) {
         ((vsh_notify_t)(uintptr_t)&vsh_notify_desc)(text);
+        notify_busy = 0;
     }
 
     /* 屏幕通知的同时写进日志，保证排错信息不丢 */
@@ -153,7 +188,8 @@ void debug_notify_icon(const char *text, int icon_type) {
 void debug_log(int level, const char *format, ...) {
     if (!debug_initialized || level > debug_level) return;
 
-    char text[512];
+    /* 99 轨 TOC 串约 700 字节，512 会静默截断——留足余量 */
+    char text[1024];
     va_list args;
     va_start(args, format);
     vsnprintf(text, sizeof(text), format, args);
@@ -163,7 +199,7 @@ void debug_log(int level, const char *format, ...) {
     int fd;
     if (sysFsOpen("/dev_hdd0/tmp/cd_plugin_debug.log",
                   SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND, &fd, NULL, 0) == 0) {
-        char log_line[640];
+        char log_line[1200];
         const char *level_str = (level == DEBUG_LEVEL_ERROR) ? "ERROR" :
                                (level == DEBUG_LEVEL_INFO) ? "INFO" : "VERBOSE";
         uint64_t us = sysGetSystemTime();

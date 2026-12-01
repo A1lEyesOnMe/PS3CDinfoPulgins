@@ -20,7 +20,7 @@ XMB 本身有一套在线 CD 信息协议，但其服务器（`dmr.allmusic.com`
 | 产物 | `ps3_cd_info_plugin.sprx`（526 KB） |
 | 数据源 | musicbrainz.org（元数据）、coverartarchive.org（封面） |
 | 传输 | HTTPS / TLS 1.2，静态链接裁剪版 PolarSSL 1.3.9 |
-| 运行环境 | Evilnat Cobra / Mamba / PS3HEN 等提供 PS3MAPI 的 CFW/HEN |
+| 运行环境 | 提供 PS3MAPI 的 CFW（Evilnat Cobra / Mamba）；**PS3HEN 未验证，勿使用** |
 | 真机测试 | 尚未进行 |
 
 ### 工作原理
@@ -130,9 +130,10 @@ make -B PORTLIBS=/usr/local/ps3dev/portlibs/ppu
 
 1. 复制 `ps3_cd_info_plugin.sprx` 到 `/dev_hdd0/plugins/`；
 2. 路径加入 `/dev_hdd0/boot_plugins.txt`；
-3. 确认 Cobra/Mamba/PS3HEN 与 PS3MAPI 已启用，重启，插入音频 CD。
+3. 确认 Cobra/Mamba 与 PS3MAPI 已启用，重启，插入音频 CD。
 
-不要在 OFW 或无 PS3MAPI 写内存能力的环境加载。
+不要在 OFW、无 PS3MAPI 写内存能力的环境，或 PS3HEN 上加载——HEN 尚未验证，
+其运行时 vsh 补丁可能与本插件的硬编码地址冲突。
 
 ### 排错
 
@@ -150,7 +151,7 @@ make -B PORTLIBS=/usr/local/ps3dev/portlibs/ppu
 | `Cover not ready (state=2)` | 封面下载失败（无 MBID / CAA 无此专辑 / 网络） |
 | TLS 握手失败（-0x....） | 打开 `mb_http_get` 的 `ssl_set_dbg` 排障 |
 | 部分唱片查不到 | MusicBrainz 无对应 TOC（404 进负缓存） |
-| 启动异常 | 用 CFW/HEN 安全模式启动后移除插件条目 |
+| 启动异常 | 用 CFW 安全模式启动后移除插件条目 |
 | 封面引用引发异常 | `src/musicbrainz.c` 的 `cdinfo_to_amg_album` 中 `coverRefId` 置 0 回退 |
 
 ### 模块说明
@@ -196,7 +197,7 @@ only shows "Track 1", "Track 2". This plugin hooks XMB's network layer and
 | Artifact | `ps3_cd_info_plugin.sprx` (526 KB) |
 | Data sources | musicbrainz.org (metadata), coverartarchive.org (covers) |
 | Transport | HTTPS / TLS 1.2, statically linked trimmed PolarSSL 1.3.9 |
-| Environment | Evilnat Cobra / Mamba / PS3HEN — any CFW/HEN exposing PS3MAPI |
+| Environment | CFW exposing PS3MAPI (Evilnat Cobra / Mamba); **PS3HEN unverified — do not use** |
 | Real-hardware testing | not yet |
 
 ### How it works
@@ -313,9 +314,11 @@ Build flow: PPU cross-compile → link `lv2-sprx.o` → strip → `sprxlinker` �
 
 1. Copy `ps3_cd_info_plugin.sprx` to `/dev_hdd0/plugins/`;
 2. Add the path to `/dev_hdd0/boot_plugins.txt`;
-3. Ensure Cobra/Mamba/PS3HEN with PS3MAPI is enabled, reboot, insert a CD.
+3. Ensure Cobra/Mamba with PS3MAPI is enabled, reboot, insert a CD.
 
-Do not load on OFW or without PS3MAPI protected-memory write support.
+Do not load on OFW, on systems without PS3MAPI protected-memory write support,
+or on PS3HEN — HEN is unverified and its runtime vsh patches may conflict with
+the plugin's hardcoded addresses.
 
 ### Troubleshooting
 

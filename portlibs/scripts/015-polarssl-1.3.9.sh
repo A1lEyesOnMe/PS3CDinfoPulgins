@@ -6,8 +6,8 @@ CURRENTPATH=`pwd`
 PLATFORM="PS3"
 
 ## 准备源码包：优先使用 archives/ 下预下载的
-if [ ! -f polarssl-${VERSION}.gpl.tgz ] && [ -f ../../archives/polarssl-${VERSION}-gpl.tgz ]; then
-  cp ../../archives/polarssl-${VERSION}-gpl.tgz polarssl-${VERSION}.gpl.tgz
+if [ ! -f polarssl-${VERSION}.gpl.tgz ] && [ -f ../archives/polarssl-${VERSION}-gpl.tgz ]; then
+  cp ../archives/polarssl-${VERSION}-gpl.tgz polarssl-${VERSION}.gpl.tgz
 fi
 if [ ! -f polarssl-${VERSION}.gpl.tgz ]; then
   wget --continue --no-check-certificate -O polarssl-${VERSION}.gpl.tgz \

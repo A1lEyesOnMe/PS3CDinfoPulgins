@@ -1,3 +1,18 @@
 # 构建产物
 build/
 *.elf
+*.sprx
+
+# macOS
+.DS_Store
+**/.DS_Store
+
+# 编辑器
+.vscode/
+
+# 本地工具链源码包（CI 从 GitHub release 下载，不入库）
+tarballs/
+portlibs/archives/
+
+# 主机侧测试
+tests/

@@ -1,7 +1,15 @@
 #include <stdio.h>
 #include <string.h>
+
+/* PSL1GHT/PS3DK 的 syscall 宏在严格 C99 下用 GNU asm 拼写 */
+#if defined(__STRICT_ANSI__)
+#define asm __asm__
+#endif
+
 #include <sys/prx.h>
+#include <sys/thread.h>
 #include <lv2/sysfs.h>
+#include <ppu-lv2.h>
 #include <ppu-types.h>
 #include "hook_net.h"
 #include "musicbrainz.h"
@@ -10,10 +18,24 @@
 
 /* ------------------------------------------------------------------ */
 /* PRX入口函数声明                                                       */
+/*                                                                       */
+/* VSH 插件由 Cobra 在内建内核线程上调用 module_start：该线程无 TLS、     */
+/* 栈仅 4KB、返回地址是毒化的 0xBADADD00。因此入口只起一个 worker 线程   */
+/* 做实际初始化，随后用 syscall 41 结束自己（不能正常 return）。          */
 /* ------------------------------------------------------------------ */
 
 s32 _ps3_cd_info_start(size_t args, void *argp);
 s32 _ps3_cd_info_stop(size_t args, void *argp);
+
+/* PS3DK/crt 期望的模块入口名；指向我们的实现 */
+s32 module_start(size_t args, void *argp) __attribute__((alias("_ps3_cd_info_start")));
+s32 module_stop(size_t args, void *argp) __attribute__((alias("_ps3_cd_info_stop")));
+
+/* 用裸 syscall 41 结束 loader 线程（不读 TLS，安全） */
+static void exit_loader_thread(int code) {
+    lv2syscall1(41, (u64)code);
+    __builtin_unreachable();
+}
 
 /* ------------------------------------------------------------------ */
 /* 日志函数                                                              */
@@ -23,7 +45,6 @@ static void plugin_log(const char *msg) {
     s32 fd;
     u64 written;
     
-    /* 使用正确的函数名：sysFsOpen, sysFsWrite, sysFsClose */
     if (sysFsOpen("/dev_hdd0/tmp/cd_plugin.log",
                   SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
                   &fd, NULL, 0) == 0) {
@@ -37,9 +58,10 @@ static void plugin_log(const char *msg) {
 /* PRX启动函数                                                           */
 /* ------------------------------------------------------------------ */
 
-s32 _ps3_cd_info_start(size_t args, void *argp) {
-    (void)args;
-    (void)argp;
+/* 后台 worker：在带 TLS 的正常线程上做实际初始化。
+ * VSH loader 线程无 TLS/4KB 栈，不能在里面跑 newlib/stdio。 */
+static void plugin_worker(void *arg) {
+    (void)arg;
 
     plugin_log("PS3 CD Info Plugin starting...");
 
@@ -57,15 +79,32 @@ s32 _ps3_cd_info_start(size_t args, void *argp) {
         plugin_log("ERROR: Failed to install network hook");
         debug_notify("CD Info Plugin: Hook FAILED!");
         debug_log(DEBUG_LEVEL_ERROR, "Failed to install network hook");
-        return SYS_PRX_STOP_OK;
+        return;
     }
     plugin_log("Network hook installed");
     debug_notify("CD Info Plugin: Ready!");
     debug_log(DEBUG_LEVEL_INFO, "Network hook installed successfully");
 
+    /* 启动状态快照：hook/DNS/缓存一次性打全，便于真机排错 */
+    hook_net_log_status("startup");
+
     plugin_log("Plugin started successfully");
 
-    return SYS_PRX_RESIDENT;
+    /* worker 常驻：hook 需要它保持存活，进入休眠循环 */
+    for (;;) {
+        lv2syscall1(141, (u64)(1000000));  /* sys_timer_usleep 1s */
+    }
+}
+
+s32 _ps3_cd_info_start(size_t args, void *argp) {
+    (void)args;
+    (void)argp;
+
+    /* VSH loader 线程只起 worker，然后裸 syscall 41 结束自己。
+     * 模块保持 resident 由内核在 join 后完成。 */
+    sysThreadCreate(NULL, plugin_worker, 0, 1000, 0x4000, 0, "cd_info_worker");
+    exit_loader_thread(SYS_PRX_RESIDENT);
+    return SYS_PRX_RESIDENT; /* unreachable */
 }
 
 /* ------------------------------------------------------------------ */
@@ -76,11 +115,9 @@ s32 _ps3_cd_info_stop(size_t args, void *argp) {
     (void)args;
     (void)argp;
 
+    /* VSH loader 线程无 TLS/小栈；只记录并用裸 syscall 41 结束自己。
+     * 插件设计为常驻，完整清理随整机断电完成。 */
     plugin_log("PS3 CD Info Plugin stopping...");
-
-    hook_net_cleanup();
-    plugin_log("Network hook removed");
-
-    plugin_log("Plugin stopped");
-    return SYS_PRX_STOP_OK;
+    exit_loader_thread(SYS_PRX_STOP_OK);
+    return SYS_PRX_STOP_OK; /* unreachable */
 }
