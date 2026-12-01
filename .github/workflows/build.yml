@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   PS3DK_VERSION: v0.31.0
@@ -131,3 +131,19 @@ jobs:
             ps3_cd_info_plugin.sprx
             ps3_cd_info_plugin.elf
           if-no-files-found: error
+
+      # 把编译产物推到 ci-build 分支，方便直接用 git/raw 取回真机部署
+      - name: Publish to ci-build branch
+        if: success()
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan ci-build
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          cp ps3_cd_info_plugin.sprx /tmp/build.sprx
+          rm -rf ./*
+          cp /tmp/build.sprx ps3_cd_info_plugin.sprx
+          git add -f ps3_cd_info_plugin.sprx
+          git commit -m "ci: build artifact $(git rev-parse --short HEAD 2>/dev/null || echo main)"
+          git push -f origin ci-build
