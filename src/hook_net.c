@@ -1000,13 +1000,43 @@ static void flush_instruction_cache(void *address, size_t size) {
 #endif
 }
 
+/*
+ * 解析 sys_net 导入桩 -> 真实函数入口。
+ *
+ * PSL1GHT：netRecv_stub 符号直接指向 OPD {entry,toc,0}，直接解引用即可。
+ *
+ * PS3DK：recv_stub 符号指向 .sceStub.text 里的桩函数代码（NOTYPE, size=0）：
+ *     lis   r12, HI       (0x3d80HHHH)
+ *     lwz   r12, LO(r12)  (0x818cLLLL)   -> r12 = *(HI:LO) = OPD 地址
+ *     lwz   r0,  0(r12)   -> entry
+ *     lwz   r2,  4(r12)   -> toc
+ *     mtctr r0; bctr
+ * LV2 加载 PRX 时把 HI:LO 处填成真实 sys_net 函数的 OPD（vsh/sys_net 共享），
+ * 因此必须模拟 lis/lwz 解出 OPD，再从 OPD 取 entry/toc。
+ * 之前错误地把桩函数头 4 字节机器码当 OPD 读，得到 0x1d674 这种假地址。
+ */
 static int resolve_net_export(uint32_t stub,
                               void **entry_out, uint64_t *toc_out) {
     const FunctionDescriptor32 *descriptor;
 
     if (!stub || !entry_out || !toc_out) return -1;
+#ifdef PS3DK_BUILD
+    {
+        const uint32_t *code = (const uint32_t *)(uintptr_t)stub;
+        uint32_t insn_lis = code[0];   /* lis r12, HI */
+        uint32_t insn_lwz = code[1];   /* lwz r12, LO(r12) */
+        uint32_t hi = insn_lis & 0xFFFF;
+        int32_t lo = (int32_t)(int16_t)(insn_lwz & 0xFFFF);
+        uint64_t opd_addr = ((uint64_t)hi << 16) + (uint64_t)(int64_t)lo;
+        if (opd_addr < 0x1000) return -1;  /* 明显非法 */
+        descriptor = (const FunctionDescriptor32 *)(uintptr_t)opd_addr;
+        debug_trace("resolve: opd from stub lis/lwz");
+    }
+#else
     descriptor = (const FunctionDescriptor32 *)(uintptr_t)stub;
+#endif
     if (!descriptor->entry || !descriptor->toc) return -1;
+    if ((descriptor->entry >> 32) != 0) return -1;  /* 32 位地址空间 */
 
     *entry_out = (void *)(uintptr_t)descriptor->entry;
     *toc_out = descriptor->toc;
@@ -1102,6 +1132,19 @@ int hook_net_init(void) {
         while (*p) m[n++] = *p++;
         v = (uint64_t)(uintptr_t)original_send_entry;
         for (int s = 60; s >= 0; s -= 4) {
+            unsigned nib = (unsigned)((v >> s) & 0xF);
+            m[n++] = nib < 10 ? (char)('0' + nib) : (char)('a' + nib - 10);
+        }
+        m[n] = 0;
+        debug_trace(m);
+    }
+    {
+        char m[96];
+        int n = 0;
+        const char *p = "hook: pid=0x";
+        while (*p) m[n++] = *p++;
+        uint64_t v = (uint64_t)(u32)sysProcessGetPid();
+        for (int s = 28; s >= 0; s -= 4) {
             unsigned nib = (unsigned)((v >> s) & 0xF);
             m[n++] = nib < 10 ? (char)('0' + nib) : (char)('a' + nib - 10);
         }
