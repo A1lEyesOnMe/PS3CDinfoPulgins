@@ -3,6 +3,7 @@
 #include <stdio.h>
 
 #ifndef HOST_TEST
+#include "ps3dk_compat.h"   /* PS3DK 原生 lv2syscallN */
 #include <ppu-lv2.h>
 #include <ppu-types.h>
 #include <lv2/syscalls.h>

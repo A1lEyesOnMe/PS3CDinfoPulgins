@@ -32,6 +32,7 @@ static uint64_t host_now_us(void) {
 }
 #define sysGetSystemTime() host_now_us()
 #else
+#include "ps3dk_compat.h"   /* PS3DK 原生 API 映射 */
 #include <polarssl/net.h>
 #include <polarssl/ssl.h>
 #include <polarssl/ctr_drbg.h>

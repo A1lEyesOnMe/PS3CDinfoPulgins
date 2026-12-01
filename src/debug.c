@@ -2,11 +2,8 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include "ps3dk_compat.h"   /* PS3DK 原生 API 映射：sysFs* -> sysLv2Fs* 等 */
 #include <sys/prx.h>
-#include <lv2/sysfs.h>
-#include <ppu-lv2.h>
-#include <lv2/syscalls.h>
-#include <lv2/systime.h>
 #include "debug.h"
 
 /*

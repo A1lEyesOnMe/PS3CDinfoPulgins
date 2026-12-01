@@ -7,6 +7,7 @@
 #define asm __asm__
 #endif
 
+#include "ps3dk_compat.h"   /* PS3DK 原生 API 映射 */
 #include <net/socket.h>
 #include <net/net.h>
 #include <netdb.h>
@@ -15,7 +16,6 @@
 #include <lv2/systime.h>
 #include <ppu-lv2.h>
 #include <sys/process.h>
-#include <sys/thread.h>
 #include "hook_net.h"
 #include "toc_reader.h"
 #include "musicbrainz.h"
