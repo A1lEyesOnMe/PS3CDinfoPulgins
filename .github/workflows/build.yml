@@ -66,6 +66,8 @@ jobs:
           echo "SDK=[$SDK]"
           TOOLBIN=$(dirname "$(find /opt/ps3dk -type f -name prx-gen | head -1)")
           echo "TOOLBIN=[$TOOLBIN]"
+          echo "::error::DIAG SDK=[$SDK] TOOLBIN=[$TOOLBIN]"
+          echo "::error::DIAG tree: $(find /opt/ps3dk -maxdepth 3 -type d | head -20 | tr '\n' ' ')"
           # PS3DK 布局：$PS3DEV/ps3dk/ppu 放 SDK 库/头/crt/linker script
           mkdir -p /opt/ps3dk/ps3dev/ps3dk
           rm -rf /opt/ps3dk/ps3dev/ps3dk/ppu /opt/ps3dk/ps3dev/ps3dk/sdk
