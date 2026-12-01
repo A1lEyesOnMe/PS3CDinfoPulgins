@@ -23,6 +23,10 @@ void debug_notify_icon(const char *text, int icon_type);
 /* 只写日志（不弹通知）；弹通知请用 debug_notify，它内部会同时记日志 */
 void debug_log(int level, const char *format, ...);
 
+/* 原生追踪探针：用 sysLv2FsWrite 直接写 cd_plugin.log，不依赖 debug 初始化，
+ * 可在 debug_init / net 初始化等早期阶段安全调用，用于定位 VSH 环境下的阻塞点。 */
+void debug_trace(const char *msg);
+
 /* 获取当前调试级别 */
 int debug_get_level(void);
 

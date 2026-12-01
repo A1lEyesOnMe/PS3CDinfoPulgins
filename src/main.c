@@ -67,24 +67,15 @@ static void plugin_worker(uint64_t arg) {
 
     plugin_log("PS3 CD Info Plugin starting...");
 
-#ifdef PS3DK_SAFE_MODE
-    /* SAFE_MODE：debug_init 读 /dev_flash + VSH notify 跳转，在 VSH 裸线程环境
-     * 有阻塞/崩溃风险，先跳过，只验证 worker 常驻与后续链路。 */
-    plugin_log("SAFE_MODE: debug_init skipped");
-#else
-    /* 初始化调试系统（默认 INFO 级别） */
+    /* 初始化调试系统（已改为 VSH 安全：无 flash 读取、无 VSH notify 跳转） */
     debug_init(DEBUG_LEVEL_INFO);
     debug_notify("CD Info Plugin: Starting...");
-#endif
 
-#ifndef PS3DK_SAFE_MODE
-    /* 初始化缓存（内部会 sysModuleLoad(NET) + netInitialize，VSH 环境有阻塞风险） */
+    /* 初始化缓存（内部 sysModuleLoad(NET) + netInitialize）——加探针定位阻塞点 */
+    debug_trace("worker: before mb_cache_init");
     mb_cache_init();
+    debug_trace("worker: after mb_cache_init");
     plugin_log("Cache initialized");
-    debug_log(DEBUG_LEVEL_VERBOSE, "Cache initialized");
-#else
-    plugin_log("SAFE_MODE: mb_cache_init skipped");
-#endif
 
 #ifdef PS3DK_SAFE_MODE
     /* 首轮真机验证：跳过内存打补丁（写错地址会崩 XMB），只验证加载+线程+日志 */

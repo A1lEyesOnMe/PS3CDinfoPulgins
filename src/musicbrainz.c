@@ -177,8 +177,17 @@ static int mb_http_init(void) {
     if (http_initialized < 0) return -1;
     http_initialized = -1;
 
-    if (load_module(SYSMODULE_NET) < 0) return -1;
-    if (netInitialize() < 0) return -1;
+    debug_trace("net: before load_module");
+    if (load_module(SYSMODULE_NET) < 0) {
+        debug_trace("net: load_module FAILED");
+        return -1;
+    }
+    debug_trace("net: before netInitialize");
+    if (netInitialize() < 0) {
+        debug_trace("net: netInitialize FAILED");
+        return -1;
+    }
+    debug_trace("net: initialized");
 
     http_initialized = 1;
     return 0;

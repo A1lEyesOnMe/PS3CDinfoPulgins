@@ -45,6 +45,27 @@ static struct {
 
 typedef int (*vsh_notify_t)(const char *text);
 
+/* ------------------------------------------------------------------ */
+/* 原生追踪探针：直接用 sysLv2FsWrite 写 cd_plugin.log，不依赖 debug 状态，
+ * 也不引用 VSH 内部函数。用于定位 VSH 裸线程环境下的阻塞点。           */
+/* ------------------------------------------------------------------ */
+void debug_trace(const char *msg) {
+    s32 fd;
+    u64 written = 0;
+    char line[512];
+    size_t n = strlen(msg);
+    if (n > sizeof(line) - 2) n = sizeof(line) - 2;
+    memcpy(line, msg, n);
+    line[n] = '\n';
+    if (sysLv2FsOpen("/dev_hdd0/tmp/cd_plugin.log",
+                     SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
+                     &fd, 0666, NULL, 0) == 0) {
+        sysLv2FsWrite(fd, line, n + 1, &written);
+        sysLv2FsFsync(fd);
+        sysLv2FsClose(fd);
+    }
+}
+
 static int debug_level = DEBUG_LEVEL_INFO;
 static int debug_initialized = 0;
 /* 仅当固件版本与硬编码 OPD 匹配时才允许调用 VSH notify（见文件头注释） */
@@ -62,45 +83,23 @@ static int notify_busy = 0;
  * 零依赖、无需 PS3MAPI。机型与 CFW/HEN 类型留给用户在问题报告里注明。
  */
 static void debug_write_env_header(void) {
-    char fw[32] = "unknown";
-    int fd;
-    if (sysFsOpen("/dev_flash/vsh/etc/version.txt", SYS_O_RDONLY, &fd, NULL, 0) == 0) {
-        char buf[64];
-        uint64_t nread = 0;
-        if (sysFsRead(fd, buf, sizeof(buf) - 1, &nread) == 0 && nread > 0) {
-            buf[nread] = '\0';
-            /* "release:04.9300:" -> "4.93" */
-            char *p = strstr(buf, "release:");
-            if (p) {
-                p += 8;
-                int i = 0;
-                while (p[i] && p[i] != ':' && i < (int)sizeof(fw) - 1) i++;
-                p[i] = '\0';
-                /* "04.9300" -> "4.93"：去掉前导零和尾随零 */
-                char *e = p + strlen(p);
-                while (e > p && e[-1] == '0') *(--e) = '\0';
-                while (p[0] == '0' && p[1] != '.' && p[1] != '\0') p++;
-                snprintf(fw, sizeof(fw), "%s", p);
-            }
-        }
-        sysFsClose(fd);
-    }
-
+    debug_trace("env: enter");
     /*
-     * notify OPD：4.93 原始逆向、4.91 已实测逆向，4.92 按夹逼推断启用
-     * （见文件头注释，未单独验证）。其他固件地址可能漂移，跳错会崩 VSH。
+     * VSH 插件运行在 Cobra 内核创建的裸线程上：这里读 /dev_flash 的固件版本
+     * 不可靠（VSH 下该路径常不可访问，实测会阻塞），且随后跳进 VSH 内部的
+     * notify OPD 更危险（裸线程无 TLS，跳错地址直接崩 XMB）。
+     * 因此在 VSH 插件模式下：固件探测与屏幕通知一律禁用，只保留日志。
+     * 固件/机型信息改由用户在问题报告里注明即可，不影响核心功能。
      */
-    vsh_notify_enabled = (strcmp(fw, "4.93") == 0 ||
-                          strcmp(fw, "4.92") == 0 ||
-                          strcmp(fw, "4.91") == 0);
+    vsh_notify_enabled = 0;
 
     debug_log(DEBUG_LEVEL_INFO,
-              "=== env: plugin=%s, fw=%s, notify=%s, level=%s ===",
-              PLUGIN_VERSION, fw,
-              vsh_notify_enabled ? "enabled" : "disabled",
+              "=== env: plugin=%s, notify=disabled (VSH safe), level=%s ===",
+              PLUGIN_VERSION,
               debug_level >= DEBUG_LEVEL_VERBOSE ? "VERBOSE" :
               debug_level >= DEBUG_LEVEL_INFO ? "INFO" :
               debug_level >= DEBUG_LEVEL_ERROR ? "ERROR" : "NONE");
+    debug_trace("env: done");
 }
 
 /*
@@ -114,10 +113,12 @@ static int debug_verbose_requested(void) {
 }
 
 void debug_init(int level) {
+    debug_trace("debug_init: enter");
     /* 标记文件优先于传入级别，仅向上提升，不降低调用方显式设定的级别 */
     if (debug_verbose_requested() && level < DEBUG_LEVEL_VERBOSE) {
         level = DEBUG_LEVEL_VERBOSE;
     }
+    debug_trace("debug_init: verbose check done");
     debug_level = level;
     debug_initialized = 1;
 
@@ -134,11 +135,14 @@ void debug_init(int level) {
         }
     }
 
+    debug_trace("debug_init: before env header");
     debug_write_env_header();
+    debug_trace("debug_init: after env header");
 
     if (debug_level >= DEBUG_LEVEL_INFO) {
         debug_notify("CD Info Plugin %s ready", PLUGIN_VERSION);
     }
+    debug_trace("debug_init: done");
 }
 
 int debug_get_level(void) {
