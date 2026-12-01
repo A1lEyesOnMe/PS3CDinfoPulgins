@@ -12,6 +12,7 @@ permissions:
 env:
   PS3DK_VERSION: v0.31.0
   PS3DK_RELEASE: https://github.com/FirebirdTA01/PS3DK/releases/download/v0.31.0
+  INSTALL: /opt/ps3dk
 
 jobs:
   build:
@@ -20,80 +21,59 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # PS3DK 是"官方格式构建工具 + PSL1GHT 兼容 API"。CI 上组装三件套：
-      #   1) Linux PPU 工具链 (gcc 16)  2) Linux 宿主工具 (prx-gen/make_sprx/fself)
-      #   3) Windows SDK 包 (平台无关的 PowerPC 库/头文件/crt/linker script)
       - name: Cache PS3DK toolchain
         id: cache-toolchain
         uses: actions/cache@v4
         with:
-          path: |
-            /opt/ps3dk
+          path: /opt/ps3dk
           key: ps3dk-${{ env.PS3DK_VERSION }}-toolchain-v1
 
       - name: Install PS3DK toolchain
         if: steps.cache-toolchain.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          sudo mkdir -p /opt/ps3dk
+          sudo mkdir -p "$INSTALL"
           echo "=== 1/3 Linux PPU toolchain (gcc16) ==="
           curl -fL --retry 3 -o /tmp/ppu.tar.xz "$PS3DK_RELEASE/ps3dev-ppu.tar.xz"
-          sudo tar -xJf /tmp/ppu.tar.xz -C /opt/ps3dk
-          echo "=== 2/3 Linux host tools (prx-gen/make_sprx/fself) ==="
+          sudo tar -xJf /tmp/ppu.tar.xz -C "$INSTALL"
+          echo "=== 2/3 Linux host tools ==="
           curl -fL --retry 3 -o /tmp/tools.tar.xz "$PS3DK_RELEASE/ps3-sdk-tools-${PS3DK_VERSION}-linux-x86_64.tar.xz"
-          sudo tar -xJf /tmp/tools.tar.xz -C /opt/ps3dk
-          echo "=== 3/3 Windows SDK (PowerPC libs/headers - platform independent) ==="
+          sudo tar -xJf /tmp/tools.tar.xz -C "$INSTALL"
+          echo "=== 3/3 Windows SDK (platform-independent PowerPC libs) ==="
           curl -fL --retry 3 -o /tmp/sdkwin.zip "$PS3DK_RELEASE/ps3-sdk-${PS3DK_VERSION}-windows-x86_64.zip"
-          sudo unzip -q /tmp/sdkwin.zip -d /opt/ps3dk
+          sudo unzip -q /tmp/sdkwin.zip -d "$INSTALL"
           rm -f /tmp/ppu.tar.xz /tmp/tools.tar.xz /tmp/sdkwin.zip
-          echo "=== installed tree ==="
-          find /opt/ps3dk -maxdepth 2 -type d | sort | head -20
 
-      - name: Verify toolchain
+      - name: Locate SDK paths
         run: |
           set -euo pipefail
-          echo "--- PPU gcc ---"
-          /opt/ps3dk/ps3dev/ppu/bin/ppu-gcc --version | head -1
-          echo "--- prx-gen ---"
-          find /opt/ps3dk -name prx-gen -type f -exec {} --version \; | head -1
-          echo "--- key libs ---"
-          find /opt/ps3dk -name 'liblv2prx.a' -o -name 'lv2-prx.ld' | head -5
-
-      - name: Assemble PS3DK SDK layout
-        run: |
-          set -uo pipefail
-          SDK=$(find /opt/ps3dk -maxdepth 2 -type d -name 'ps3-sdk-*-windows-x86_64' | head -1)
-          SDK=$(find /opt/ps3dk -maxdepth 2 -type d -name 'ps3-sdk-*-windows-x86_64' | head -1)
-          TOOLBIN=$(dirname "$(find /opt/ps3dk -type f -name prx-gen | head -1)")
-          mkdir -p /opt/ps3dk/ps3dev/bin /opt/ps3dk/ps3dev/ps3dk
-          rm -rf /opt/ps3dk/ps3dev/ps3dk/ppu /opt/ps3dk/ps3dev/ps3dk/sdk
-          ln -s "$SDK/ppu" /opt/ps3dk/ps3dev/ps3dk/ppu 2>&1 || echo "::error::ln ppu failed: $?"
-          ln -s "$SDK/sdk" /opt/ps3dk/ps3dev/ps3dk/sdk 2>&1 || echo "::error::ln sdk failed: $?"
-          for t in prx-gen make_sprx fself sprxlinker make_self nidgen; do
-            ln -sf "$TOOLBIN/$t" /opt/ps3dk/ps3dev/bin/$t 2>&1 || echo "::error::ln $t failed: $?"
-          done
-          CR=$(ls -l /opt/ps3dk/ps3dev/ps3dk/ppu/lib/lv2-prx-crt.o 2>&1); echo "::error::CRT=$CR"
-          PG=$(ls -l /opt/ps3dk/ps3dev/bin/prx-gen 2>&1); echo "::error::PRXGEN=$PG"
-          echo "::error::SDK=$SDK TOOLBIN=$TOOLBIN"
+          SDK=$(find "$INSTALL" -maxdepth 2 -type d -name 'ps3-sdk-*-windows-x86_64' | head -1)
+          TOOLBIN=$(dirname "$(find "$INSTALL" -type f -name prx-gen | head -1)")
+          test -f "$SDK/ppu/lib/lv2-prx-crt.o"
+          test -x "$TOOLBIN/prx-gen"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          echo "TOOLBIN=$TOOLBIN" >> "$GITHUB_ENV"
+          echo "SDK=$SDK"
+          echo "TOOLBIN=$TOOLBIN"
 
       - name: Build PolarSSL portlib
         run: |
           set -euo pipefail
-          export PS3DEV=/opt/ps3dk/ps3dev
-          export PSL1GHT=/opt/ps3dk/ps3dev/ps3dk
-          export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$PATH"
+          export PS3DEV="$INSTALL/ps3dev"
+          export PSL1GHT="$SDK"
+          export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$TOOLBIN:$PATH"
           mkdir -p "$PS3DEV/portlibs/ppu/include" "$PS3DEV/portlibs/ppu/lib"
           cd portlibs/scripts && ./015-polarssl-1.3.9.sh
-          echo "--- polarssl built ---"
           ls -l "$PS3DEV/portlibs/ppu/lib/"*.a
 
       - name: Build plugin with PS3DK toolchain
         run: |
           set -euo pipefail
-          export PS3DK_ROOT=/opt/ps3dk
-          export PS3DEV=/opt/ps3dk/ps3dev
-          export PSL1GHT=/opt/ps3dk/ps3dev/ps3dk
-          export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$PATH"
+          export PS3DK_SDK="$SDK"
+          export PS3DK_TOOLBIN="$TOOLBIN"
+          export PS3DEV="$INSTALL/ps3dev"
+          export PSL1GHT="$SDK"
+          export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$TOOLBIN:$PATH"
           make -B
 
       - name: Verify artifact format
@@ -104,10 +84,9 @@ jobs:
           import struct
           d = open('ps3_cd_info_plugin.sprx','rb').read()
           assert d[:4] == b'SCE\x00', 'not a SELF'
-          attr = struct.unpack('>H', d[8:10])[0]
           off = struct.unpack('>Q', d[0x18:0x20])[0]
           etype = struct.unpack('>H', d[off+0x10:off+0x12])[0]
-          print(f'SELF attr=0x{attr:x}, inner e_type=0x{etype:x}')
+          print(f'inner e_type=0x{etype:x}')
           assert etype == 0xffa4, f'expected ET_PRSX(0xffa4), got {etype:#x}'
           print('OK: official PRX format')
           PY

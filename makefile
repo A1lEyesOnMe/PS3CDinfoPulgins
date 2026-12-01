@@ -10,18 +10,17 @@
 #     可被 Cobra/官方 VSH 插件加载器加载。用 prx-gen 做后处理。
 #   * 经典 PSL1GHT（PS3DK_ROOT 未设置）：旧格式，仅本地兼容用，真机不可加载。
 #------------------------------------------------------------------------------
-ifdef PS3DK_ROOT
-  # PS3DK 从 Windows SDK zip 提取的平台无关库/头/crt，配 Linux gcc16 工具链
-  # CI 已把 SDK 的 ppu/ 软链到 $PS3DEV/ps3dk/ppu，宿主工具放到 $PS3DEV/bin
-  PS3DEV      := $(PS3DK_ROOT)/ps3dev
+ifdef PS3DK_SDK
+  # PS3DK：CI 直接用绝对路径（不做软链），配 Linux gcc16 工具链
+  # PS3DEV 由 CI 通过环境变量提供
   PREFIX      := $(PS3DEV)/ppu
   PORTLIBS    := $(PS3DEV)/portlibs/ppu
-  SDKINC      := $(PS3DEV)/ps3dk/ppu/include
-  SDKLIB      := $(PS3DEV)/ps3dk/ppu/lib
+  SDKINC      := $(PS3DK_SDK)/ppu/include
+  SDKLIB      := $(PS3DK_SDK)/ppu/lib
   PRX_CRT     := $(SDKLIB)/lv2-prx-crt.o
   PRX_LD      := $(SDKLIB)/lv2-prx.ld
-  PRXGEN      := $(PS3DEV)/bin/prx-gen
-  MAKE_SPRX   := $(PS3DEV)/bin/make_sprx
+  PRXGEN      := $(PS3DK_TOOLBIN)/prx-gen
+  MAKE_SPRX   := $(PS3DK_TOOLBIN)/make_sprx
   USE_PS3DK   := 1
 else
   PREFIX      := /usr/local/ps3dev/ppu
