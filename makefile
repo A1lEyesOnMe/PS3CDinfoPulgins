@@ -46,6 +46,8 @@ ifeq ($(USE_PS3DK),1)
   CFLAGS  += -I$(SDKINC)
   # sys_net 导入桩符号在 PS3DK 用裸名（netRecv 而非 netRecv_stub）
   CFLAGS  += -DPS3DK_BUILD
+  # 首次真机验证：跳过网络 hook 打补丁，避免写坏 VSH 内存导致 XMB 崩溃
+  CFLAGS  += -DPS3DK_SAFE_MODE
 endif
 
 LDFLAGS := -L$(PREFIX)/lib

@@ -85,7 +85,13 @@ static void plugin_worker(void *arg) {
     plugin_log("Cache initialized");
     debug_log(DEBUG_LEVEL_VERBOSE, "Cache initialized");
 
-    /* 安装网络hook */
+    /* 安装网络hook。
+     * SAFE_MODE：PS3DK 首次真机验证时跳过内存打补丁（写错地址会崩 XMB），
+     * 只验证加载+线程+日志链路。定义 PS3DK_SAFE_MODE 即启用。 */
+#ifdef PS3DK_SAFE_MODE
+    plugin_log("SAFE_MODE: skip network hook install");
+    plugin_log("Plugin started successfully (SAFE_MODE)");
+#else
     if (hook_net_init() < 0) {
         plugin_log("ERROR: Failed to install network hook");
         debug_notify("CD Info Plugin: Hook FAILED!");
@@ -100,6 +106,7 @@ static void plugin_worker(void *arg) {
     hook_net_log_status("startup");
 
     plugin_log("Plugin started successfully");
+#endif
 
     /* worker 常驻：hook 需要它保持存活，进入休眠循环 */
     for (;;) {
