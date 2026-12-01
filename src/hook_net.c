@@ -48,12 +48,13 @@ typedef struct {
 /* sys_net 导入桩符号：PSL1GHT 用 *_stub 后缀，PS3DK 用裸名。
  * 这里用宏统一，构建时按工具链选择。 */
 #ifdef PS3DK_BUILD
-extern uint32_t netRecv;
-extern uint32_t netSend;
-extern uint32_t netGetHostByName;
-#define netRecv_stub          netRecv
-#define netSend_stub          netSend
-#define netGetHostByName_stub netGetHostByName
+/* PS3DK libnet.a 的导入桩符号（小写，无 net 前缀） */
+extern uint32_t recv_stub;
+extern uint32_t send_stub;
+extern uint32_t gethostbyname_stub;
+#define netRecv_stub          recv_stub
+#define netSend_stub          send_stub
+#define netGetHostByName_stub gethostbyname_stub
 #else
 extern uint32_t netRecv_stub;
 extern uint32_t netSend_stub;
