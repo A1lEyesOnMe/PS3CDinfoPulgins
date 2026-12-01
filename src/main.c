@@ -60,6 +60,29 @@ static void plugin_log(const char *msg) {
     }
 }
 
+/* 裸线程安全的整数日志：手写 hex，不调用 snprintf/newlib */
+static void plugin_log_hex(const char *tag, uint64_t value) {
+    char buf[32];
+    int i = 0;
+    buf[i++] = '0'; buf[i++] = 'x';
+    int started = 0;
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        unsigned nibble = (unsigned)((value >> shift) & 0xF);
+        if (nibble || started || shift == 0) {
+            buf[i++] = (nibble < 10) ? (char)('0' + nibble) : (char)('a' + nibble - 10);
+            started = 1;
+        }
+    }
+    buf[i] = 0;
+    /* tag + hex 拼接到静态缓冲（单线程启动路径，安全） */
+    static char line[64];
+    int j = 0;
+    for (const char *p = tag; *p && j < 56; ++p) line[j++] = *p;
+    for (int k = 0; k < i && j < 62; ++k) line[j++] = buf[k];
+    line[j] = 0;
+    plugin_log(line);
+}
+
 /* ------------------------------------------------------------------ */
 /* PRX启动函数                                                           */
 /* ------------------------------------------------------------------ */
@@ -74,6 +97,7 @@ static void plugin_worker(void *arg) {
     (void)arg;
 #endif
 
+    plugin_log("worker: entered");
     plugin_log("PS3 CD Info Plugin starting...");
 
     /* 初始化调试系统（默认INFO级别） */
@@ -128,9 +152,7 @@ s32 _ps3_cd_info_start(size_t args, void *argp) {
     sys_ppu_thread_t tid;
     int rc = sys_ppu_thread_create(&tid, plugin_worker, 0, 1000, 0x4000,
                                    0, "cd_info_worker");
-    if (rc != 0) {
-        plugin_log("ERROR: sys_ppu_thread_create failed");
-    }
+    plugin_log_hex("sys_ppu_thread_create rc=", (uint64_t)(int64_t)rc);
 #else
     sysThreadCreate(NULL, plugin_worker, 0, 1000, 0x4000, 0, "cd_info_worker");
 #endif
