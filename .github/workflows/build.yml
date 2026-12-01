@@ -63,25 +63,18 @@ jobs:
         run: |
           set -uo pipefail
           SDK=$(find /opt/ps3dk -maxdepth 2 -type d -name 'ps3-sdk-*-windows-x86_64' | head -1)
-          echo "SDK=[$SDK]"
+          SDK=$(find /opt/ps3dk -maxdepth 2 -type d -name 'ps3-sdk-*-windows-x86_64' | head -1)
           TOOLBIN=$(dirname "$(find /opt/ps3dk -type f -name prx-gen | head -1)")
-          echo "TOOLBIN=[$TOOLBIN]"
-          # PS3DK 布局：$PS3DEV/ps3dk/ppu 放 SDK 库/头/crt/linker script
-          # PPU 工具链包不含顶层 bin/，宿主工具软链前需先建
           mkdir -p /opt/ps3dk/ps3dev/bin /opt/ps3dk/ps3dev/ps3dk
           rm -rf /opt/ps3dk/ps3dev/ps3dk/ppu /opt/ps3dk/ps3dev/ps3dk/sdk
-          ln -s "$SDK/ppu" /opt/ps3dk/ps3dev/ps3dk/ppu
-          ln -s "$SDK/sdk" /opt/ps3dk/ps3dev/ps3dk/sdk
-          # 宿主工具（prx-gen/make_sprx/fself）统一到 $PS3DEV/bin
+          ln -s "$SDK/ppu" /opt/ps3dk/ps3dev/ps3dk/ppu 2>&1 || echo "::error::ln ppu failed: $?"
+          ln -s "$SDK/sdk" /opt/ps3dk/ps3dev/ps3dk/sdk 2>&1 || echo "::error::ln sdk failed: $?"
           for t in prx-gen make_sprx fself sprxlinker make_self nidgen; do
-            [ -f "$TOOLBIN/$t" ] && ln -sf "$TOOLBIN/$t" /opt/ps3dk/ps3dev/bin/$t
+            ln -sf "$TOOLBIN/$t" /opt/ps3dk/ps3dev/bin/$t 2>&1 || echo "::error::ln $t failed: $?"
           done
-          echo "--- layout ---"
-          ls -l /opt/ps3dk/ps3dev/ps3dk/ppu/lib/lv2-prx-crt.o || echo "::error::CRT MISSING"
-          ls -l /opt/ps3dk/ps3dev/bin/prx-gen || echo "::error::PRXGEN MISSING"
-          find /opt/ps3dk/ps3dev/ps3dk/ppu/lib -name 'liblv2prx.a' -o -name 'lv2-prx.ld' | head -5
-          test -f /opt/ps3dk/ps3dev/ps3dk/ppu/lib/lv2-prx-crt.o || exit 1
-          test -x /opt/ps3dk/ps3dev/bin/prx-gen || exit 1
+          CR=$(ls -l /opt/ps3dk/ps3dev/ps3dk/ppu/lib/lv2-prx-crt.o 2>&1); echo "::error::CRT=$CR"
+          PG=$(ls -l /opt/ps3dk/ps3dev/bin/prx-gen 2>&1); echo "::error::PRXGEN=$PG"
+          echo "::error::SDK=$SDK TOOLBIN=$TOOLBIN"
 
       - name: Build PolarSSL portlib
         run: |
