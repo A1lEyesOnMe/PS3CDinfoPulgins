@@ -47,9 +47,18 @@ static void exit_loader_thread(int code) {
 /* 日志函数                                                              */
 /* ------------------------------------------------------------------ */
 
+/* 用裸 LV2 syscall 写日志，绕开 PS3DK 下行为异常的 sysFs 封装。
+ * syscall: 8=open, 9=close, 10=read, 11=write。
+ * open(path, flags, mode) -> fd; write(fd, buf, len) -> written。
+ * flags: O_WRONLY=1, O_CREAT=0x40, O_APPEND=0x400 (PS3 LV2)。 */
+#define PS3_SYS_OPEN  8
+#define PS3_SYS_CLOSE 9
+#define PS3_SYS_WRITE 11
+#define PS3_O_WRONLY  0x001
+#define PS3_O_CREAT   0x040
+#define PS3_O_APPEND  0x400
+
 static void plugin_log(const char *msg) {
-    s32 fd;
-    u64 written;
     char line[256];
     size_t n = strlen(msg);
     if (n > sizeof(line) - 2) n = sizeof(line) - 2;
@@ -57,12 +66,15 @@ static void plugin_log(const char *msg) {
     line[n] = '\n';
     line[n + 1] = 0;
 
-    if (sysFsOpen("/dev_hdd0/tmp/cd_plugin.log",
-                  SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
-                  &fd, NULL, 0) == 0) {
-        sysFsWrite(fd, line, n + 1, &written);
-        sysFsClose(fd);
-    }
+    /* 裸 open：r3=path, r4=flags, r5=mode */
+    s32 fd = (s32)lv2syscall3(PS3_SYS_OPEN,
+                              (u64)(uintptr_t)"/dev_hdd0/tmp/cd_plugin.log",
+                              (u64)(PS3_O_WRONLY | PS3_O_CREAT | PS3_O_APPEND),
+                              (u64)0666);
+    if (fd < 0) return;
+    /* 裸 write：r3=fd, r4=buf, r5=len */
+    lv2syscall3(PS3_SYS_WRITE, (u64)fd, (u64)(uintptr_t)line, (u64)(n + 1));
+    lv2syscall1(PS3_SYS_CLOSE, (u64)fd);
 }
 
 /* 裸线程安全的整数日志：手写 hex，不调用 snprintf/newlib */
