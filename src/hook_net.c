@@ -64,6 +64,7 @@ extern uint32_t netGetHostByName_stub;
 
 #define SYSCALL8_OPCODE_PS3MAPI        0x7777
 #define PS3MAPI_OPCODE_SET_PROCESS_MEM 0x0032
+#define PS3MAPI_OPCODE_GET_PROCESS_MEM 0x0031
 
 static void *original_recv_entry = NULL;
 static void *original_send_entry = NULL;
@@ -1096,11 +1097,21 @@ static int write_process_memory(void *address, const void *data, size_t size) {
         m[n] = 0;
         debug_trace(m);
     }
-    if (result != 0) return -1;
-    debug_trace("wpm: before memcmp");
-    if (memcmp(address, data, size) != 0) {
-        debug_trace("wpm: memcmp MISMATCH");
-        return -1;
+    /* 不信任 SET 返回值（PS3MAPI 成功时可能非 0）；用 GET_PROC_MEM 读回验证。 */
+    debug_trace("wpm: verify via GET_PROC_MEM");
+    {
+        uint8_t check[64];
+        size_t csize = size > sizeof(check) ? sizeof(check) : size;
+        memset(check, 0, sizeof(check));
+        lv2syscall6(8, SYSCALL8_OPCODE_PS3MAPI, PS3MAPI_OPCODE_GET_PROCESS_MEM,
+                    (u64)(u32)sysProcessGetPid(), (u64)address,
+                    (u64)(uintptr_t)check, (u64)csize);
+        debug_trace("wpm: GET returned");
+        if (memcmp(check, data, csize) != 0) {
+            debug_trace("wpm: readback MISMATCH");
+            return -1;
+        }
+        debug_trace("wpm: readback OK");
     }
     debug_trace("wpm: before icache flush");
     flush_instruction_cache(address, size);
