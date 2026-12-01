@@ -40,10 +40,10 @@ jobs:
           curl -fL --retry 3 -o /tmp/ppu.tar.xz "$PS3DK_RELEASE/ps3dev-ppu.tar.xz"
           sudo tar -xJf /tmp/ppu.tar.xz -C /opt/ps3dk
           echo "=== 2/3 Linux host tools (prx-gen/make_sprx/fself) ==="
-          curl -fL --retry 3 -o /tmp/tools.tar.xz "$PS3DK_RELEASE/ps3-sdk-tools-${PS3DK_VERSION#v}-linux-x86_64.tar.xz"
+          curl -fL --retry 3 -o /tmp/tools.tar.xz "$PS3DK_RELEASE/ps3-sdk-tools-${PS3DK_VERSION}-linux-x86_64.tar.xz"
           sudo tar -xJf /tmp/tools.tar.xz -C /opt/ps3dk
           echo "=== 3/3 Windows SDK (PowerPC libs/headers - platform independent) ==="
-          curl -fL --retry 3 -o /tmp/sdkwin.zip "$PS3DK_RELEASE/ps3-sdk-${PS3DK_VERSION#v}-windows-x86_64.zip"
+          curl -fL --retry 3 -o /tmp/sdkwin.zip "$PS3DK_RELEASE/ps3-sdk-${PS3DK_VERSION}-windows-x86_64.zip"
           sudo unzip -q /tmp/sdkwin.zip -d /opt/ps3dk
           rm -f /tmp/ppu.tar.xz /tmp/tools.tar.xz /tmp/sdkwin.zip
           echo "=== installed tree ==="
