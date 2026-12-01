@@ -149,9 +149,11 @@ s32 _ps3_cd_info_start(size_t args, void *argp) {
      * 模块保持 resident 由内核在 join 后完成。 */
 #ifdef PS3DK_BUILD
     /* liblv2prx 的版本：无 TLS 安全，入口签名 void(uint64_t) */
+    plugin_log("before sys_ppu_thread_create");
     sys_ppu_thread_t tid;
-    int rc = sys_ppu_thread_create(&tid, plugin_worker, 0, 1000, 0x4000,
-                                   0, "cd_info_worker");
+    int rc = sys_ppu_thread_create(&tid, plugin_worker, 0, 2000, 0x4000,
+                                   SYS_PPU_THREAD_CREATE_JOINABLE, "cd_info_worker");
+    plugin_log("after sys_ppu_thread_create");
     plugin_log_hex("sys_ppu_thread_create rc=", (uint64_t)(int64_t)rc);
 #else
     sysThreadCreate(NULL, plugin_worker, 0, 1000, 0x4000, 0, "cd_info_worker");
