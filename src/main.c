@@ -7,7 +7,13 @@
 #endif
 
 #include <sys/prx.h>
+#ifdef PS3DK_BUILD
+/* VSH 裸线程（无 TLS）上起线程必须用 liblv2prx 的 sys_ppu_thread_create，
+ * 它不读 TLS；sysThreadCreate 是 liblv2 封装，在裸线程上会失败。 */
+#include <sys/ppu_thread.h>
+#else
 #include <sys/thread.h>
+#endif
 #include <lv2/sysfs.h>
 #include <ppu-lv2.h>
 #include <ppu-types.h>
@@ -60,8 +66,13 @@ static void plugin_log(const char *msg) {
 
 /* 后台 worker：在带 TLS 的正常线程上做实际初始化。
  * VSH loader 线程无 TLS/4KB 栈，不能在里面跑 newlib/stdio。 */
+#ifdef PS3DK_BUILD
+static void plugin_worker(uint64_t arg) {
+    (void)arg;
+#else
 static void plugin_worker(void *arg) {
     (void)arg;
+#endif
 
     plugin_log("PS3 CD Info Plugin starting...");
 
@@ -100,9 +111,22 @@ s32 _ps3_cd_info_start(size_t args, void *argp) {
     (void)args;
     (void)argp;
 
+    /* 入口探针：确认 module_start 是否真的被调用 */
+    plugin_log("module_start: entered");
+
     /* VSH loader 线程只起 worker，然后裸 syscall 41 结束自己。
      * 模块保持 resident 由内核在 join 后完成。 */
+#ifdef PS3DK_BUILD
+    /* liblv2prx 的版本：无 TLS 安全，入口签名 void(uint64_t) */
+    sys_ppu_thread_t tid;
+    int rc = sys_ppu_thread_create(&tid, plugin_worker, 0, 1000, 0x4000,
+                                   0, "cd_info_worker");
+    if (rc != 0) {
+        plugin_log("ERROR: sys_ppu_thread_create failed");
+    }
+#else
     sysThreadCreate(NULL, plugin_worker, 0, 1000, 0x4000, 0, "cd_info_worker");
+#endif
     exit_loader_thread(SYS_PRX_RESIDENT);
     return SYS_PRX_RESIDENT; /* unreachable */
 }
