@@ -43,6 +43,8 @@ CFLAGS  += -I$(PREFIX)/include
 CFLAGS  += -I$(PORTLIBS)/include
 ifeq ($(USE_PS3DK),1)
   CFLAGS  += -I$(SDKINC)
+  # sys_net 导入桩符号在 PS3DK 用裸名（netRecv 而非 netRecv_stub）
+  CFLAGS  += -DPS3DK_BUILD
 endif
 
 LDFLAGS := -L$(PREFIX)/lib
