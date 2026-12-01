@@ -71,13 +71,11 @@ jobs:
           ./015-polarssl-1.3.9.sh >> /tmp/polarssl_build.log 2>&1
           RC=$?
           echo "RC=$RC" >> /tmp/polarssl_build.log
-          if [ $RC -ne 0 ]; then
-            echo "::error::PolarSSL build failed rc=$RC"
-            grep -iE 'error|undefined|cannot|fatal' /tmp/polarssl_build.log | tail -20 | while IFS= read -r line; do echo "::error::$line"; done
-            echo "::error::--- tail ---"
-            tail -15 /tmp/polarssl_build.log | while IFS= read -r line; do echo "::error::$line"; done
-            exit 1
-          fi
+          echo "::error::=== POLARSSL RC=$RC LOG ($(wc -c < /tmp/polarssl_build.log) bytes) ==="
+          tail -25 /tmp/polarssl_build.log | sed 's/^/::error::/'
+          echo "::error::=== PS3DEV contents ==="
+          find "$PS3DEV/portlibs/ppu" -type f 2>/dev/null | head -10 | sed 's/^/::error::/'
+          if [ $RC -ne 0 ]; then exit 1; fi
           ls -l "$PS3DEV/portlibs/ppu/lib/"*.a
 
       - name: Upload PolarSSL log (debug)
