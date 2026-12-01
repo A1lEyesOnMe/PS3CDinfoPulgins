@@ -1192,10 +1192,11 @@ int hook_net_init(void) {
         debug_trace(m);
     }
     debug_trace("hook: addresses OK, proceed to patch");
-    if ((hooked_recv_descriptor->entry >> 32) != 0 ||
-        (hooked_recv_descriptor->toc >> 32) != 0 ||
-        (hooked_send_descriptor->entry >> 32) != 0 ||
-        (hooked_send_descriptor->toc >> 32) != 0) {
+    /* PSL1GHT 下这几个描述符是 32 位值；PS3DK gcc16 里符号地址可能是
+     * 64 位（高 32 位非零），但 PPC 实际只用低 32 位构造跳转，故只检查非零。 */
+    if (!hooked_recv_descriptor->entry || !hooked_recv_descriptor->toc ||
+        !hooked_send_descriptor->entry || !hooked_send_descriptor->toc) {
+        debug_trace("hook: hooked descriptor invalid");
         original_recv_entry = NULL;
         original_send_entry = NULL;
         return -1;
