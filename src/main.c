@@ -77,11 +77,13 @@ static void plugin_worker(uint64_t arg) {
     debug_notify("CD Info Plugin: Starting...");
 #endif
 
-    /* 初始化缓存 */
+#ifndef PS3DK_SAFE_MODE
+    /* 初始化缓存（内部会 sysModuleLoad(NET) + netInitialize，VSH 环境有阻塞风险） */
     mb_cache_init();
     plugin_log("Cache initialized");
-#ifndef PS3DK_SAFE_MODE
     debug_log(DEBUG_LEVEL_VERBOSE, "Cache initialized");
+#else
+    plugin_log("SAFE_MODE: mb_cache_init skipped");
 #endif
 
 #ifdef PS3DK_SAFE_MODE
