@@ -1023,20 +1023,29 @@ static int resolve_net_export(uint32_t stub,
 #ifdef PS3DK_BUILD
     {
         const uint32_t *code = (const uint32_t *)(uintptr_t)stub;
-        /* 桩函数布局：+0 stw r2,40(r1); +4 lis r12,HI; +8 lwz r12,LO(r12) */
-        uint32_t insn_lis = code[1];   /* lis r12, HI */
-        uint32_t insn_lwz = code[2];   /* lwz r12, LO(r12) */
-        if ((insn_lis & 0xFFFF0000u) != 0x3D800000u ||
-            (insn_lwz & 0xFFFF0000u) != 0x818C0000u) {
-            debug_trace("resolve: unexpected stub prologue");
-            return -1;
+        /* 探针：把桩地址处前 3 条指令与 stub 值按 hex 打出来，确定真实布局 */
+        char m[160];
+        int n = 0;
+        const char *p = "resolve: stub=0x";
+        while (*p) m[n++] = *p++;
+        uint64_t v = (uint64_t)(uintptr_t)stub;
+        for (int s = 28; s >= 0; s -= 4) {
+            unsigned nib = (unsigned)((v >> s) & 0xF);
+            m[n++] = nib < 10 ? (char)('0' + nib) : (char)('a' + nib - 10);
         }
-        uint32_t hi = insn_lis & 0xFFFF;
-        int32_t lo = (int32_t)(int16_t)(insn_lwz & 0xFFFF);
-        uint64_t opd_addr = ((uint64_t)hi << 16) + (uint64_t)(int64_t)lo;
-        if (opd_addr < 0x1000) return -1;  /* 明显非法 */
-        descriptor = (const FunctionDescriptor32 *)(uintptr_t)opd_addr;
-        debug_trace("resolve: opd from stub lis/lwz");
+        p = " code=";
+        while (*p) m[n++] = *p++;
+        for (int w = 0; w < 3; ++w) {
+            uint32_t insn = code[w];
+            for (int s = 28; s >= 0; s -= 4) {
+                unsigned nib = (unsigned)((insn >> s) & 0xF);
+                m[n++] = nib < 10 ? (char)('0' + nib) : (char)('a' + nib - 10);
+            }
+            m[n++] = ' ';
+        }
+        m[n] = 0;
+        debug_trace(m);
+        return -1;  /* 探针阶段不做任何解引用 */
     }
 #else
     descriptor = (const FunctionDescriptor32 *)(uintptr_t)stub;
