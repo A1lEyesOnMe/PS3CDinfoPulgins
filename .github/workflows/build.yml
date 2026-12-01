@@ -58,15 +58,19 @@ jobs:
 
       - name: Build PolarSSL portlib
         run: |
+          mkdir -p /tmp
+          echo "SDK=[$SDK] TOOLBIN=[$TOOLBIN] INSTALL=[$INSTALL]" > /tmp/polarssl_build.log 2>&1
           set -euo pipefail
           export PS3DEV="$INSTALL/ps3dev"
           export PSL1GHT="$SDK"
           export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$TOOLBIN:$PATH"
+          echo "PS3DEV=$PS3DEV PSL1GHT=$PSL1GHT" >> /tmp/polarssl_build.log 2>&1
           mkdir -p "$PS3DEV/portlibs/ppu/include" "$PS3DEV/portlibs/ppu/lib"
           cd portlibs/scripts
           set +e
-          ./015-polarssl-1.3.9.sh > /tmp/polarssl_build.log 2>&1
+          ./015-polarssl-1.3.9.sh >> /tmp/polarssl_build.log 2>&1
           RC=$?
+          echo "RC=$RC" >> /tmp/polarssl_build.log
           if [ $RC -ne 0 ]; then
             echo "::error::PolarSSL build failed rc=$RC"
             grep -iE 'error|undefined|cannot|fatal' /tmp/polarssl_build.log | tail -20 | while IFS= read -r line; do echo "::error::$line"; done
@@ -75,6 +79,14 @@ jobs:
             exit 1
           fi
           ls -l "$PS3DEV/portlibs/ppu/lib/"*.a
+
+      - name: Upload PolarSSL log (debug)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polarssl-log
+          path: /tmp/polarssl_build.log
+          if-no-files-found: ignore
 
       - name: Build plugin with PS3DK toolchain
         run: |
