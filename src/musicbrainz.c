@@ -181,7 +181,13 @@ static int mb_http_init(void) {
     if (http_initialized < 0) return -1;
     http_initialized = -1;
 
-    debug_trace("net: before load_module");
+#ifdef PS3DK_BUILD
+    /* VSH 插件模式：网络栈由系统/VSH 在开机时初始化（webMAN 的 HTTP/FTP
+     * 即为证据）。从 Cobra 裸线程再调 sysModuleLoad / sysModuleIsLoaded /
+     * netInitialize 都会死锁——实测卡在 sysModuleIsLoaded。这里直接跳过，
+     * 后续 socket()/connect() 使用 VSH 已就绪的网络栈。 */
+    debug_trace("net: VSH mode, skip sysmodule/netInitialize");
+#else
     if (load_module(SYSMODULE_NET) < 0) {
         debug_trace("net: load_module FAILED");
         return -1;
@@ -191,6 +197,7 @@ static int mb_http_init(void) {
         debug_trace("net: netInitialize FAILED");
         return -1;
     }
+#endif
     debug_trace("net: initialized");
 
     http_initialized = 1;
