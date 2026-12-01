@@ -1076,12 +1076,40 @@ int hook_net_init(void) {
     uint32_t recv_hook_jump[6];
     uint32_t send_hook_jump[6];
 
+    debug_trace("hook: enter");
+
     if (resolve_net_export(netRecv_stub, &original_recv_entry, &recv_toc) < 0 ||
         resolve_net_export(netSend_stub, &original_send_entry, &send_toc) < 0) {
+        debug_trace("hook: resolve_net_export FAILED");
         original_recv_entry = NULL;
         original_send_entry = NULL;
         return -1;
     }
+
+    /* 探针：打印解析出的入口地址与 PID，确认后再启用写内存。
+     * 只观察、不写、不读原指令，避免地址错误导致 XMB 崩溃。 */
+    {
+        char m[128];
+        int n = 0;
+        const char *p = "hook: recv_entry=0x";
+        while (*p) m[n++] = *p++;
+        uint64_t v = (uint64_t)(uintptr_t)original_recv_entry;
+        for (int s = 60; s >= 0; s -= 4) {
+            unsigned nib = (unsigned)((v >> s) & 0xF);
+            m[n++] = nib < 10 ? (char)('0' + nib) : (char)('a' + nib - 10);
+        }
+        p = " send_entry=0x";
+        while (*p) m[n++] = *p++;
+        v = (uint64_t)(uintptr_t)original_send_entry;
+        for (int s = 60; s >= 0; s -= 4) {
+            unsigned nib = (unsigned)((v >> s) & 0xF);
+            m[n++] = nib < 10 ? (char)('0' + nib) : (char)('a' + nib - 10);
+        }
+        m[n] = 0;
+        debug_trace(m);
+    }
+    debug_trace("hook: probe only, skip patch");
+    return -1;  /* 探针版本：只观察地址，不执行写内存 */
     if ((hooked_recv_descriptor->entry >> 32) != 0 ||
         (hooked_recv_descriptor->toc >> 32) != 0 ||
         (hooked_send_descriptor->entry >> 32) != 0 ||

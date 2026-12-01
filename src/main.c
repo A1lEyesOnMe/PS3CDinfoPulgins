@@ -77,24 +77,14 @@ static void plugin_worker(uint64_t arg) {
     debug_trace("worker: after mb_cache_init");
     plugin_log("Cache initialized");
 
-#ifdef PS3DK_SAFE_MODE
-    /* 首轮真机验证：跳过内存打补丁（写错地址会崩 XMB），只验证加载+线程+日志 */
-    plugin_log("SAFE_MODE: network hook skipped");
-#else
-    /* 安装网络 hook */
+    /* 安装网络 hook（探针版：只解析地址、不写内存，确认安全后再启用打补丁） */
     if (hook_net_init() < 0) {
-        plugin_log("ERROR: Failed to install network hook");
-        debug_notify("CD Info Plugin: Hook FAILED!");
-        debug_log(DEBUG_LEVEL_ERROR, "Failed to install network hook");
-        return;
+        plugin_log("hook_net_init returned <0 (probe mode)");
+        /* 探针阶段不 return，继续走到 started，便于观察完整链路 */
+    } else {
+        plugin_log("Network hook installed");
     }
-    plugin_log("Network hook installed");
-    debug_notify("CD Info Plugin: Ready!");
-    debug_log(DEBUG_LEVEL_INFO, "Network hook installed successfully");
-
-    /* 启动状态快照 */
-    hook_net_log_status("startup");
-#endif
+    debug_log(DEBUG_LEVEL_INFO, "Network hook stage done");
 
     plugin_log("Plugin started successfully");
 
