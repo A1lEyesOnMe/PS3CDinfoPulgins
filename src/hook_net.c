@@ -16,6 +16,7 @@
 #include <lv2/systime.h>
 #include <ppu-lv2.h>
 #include <sys/process.h>
+#include <sys/thread.h>      /* sysThreadCreate (prefetch worker) */
 #include "hook_net.h"
 #include "toc_reader.h"
 #include "musicbrainz.h"

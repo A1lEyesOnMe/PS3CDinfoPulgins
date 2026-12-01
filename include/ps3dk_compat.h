@@ -25,9 +25,10 @@
 #include <sys/file.h>
 
 /* ---- 文件系统：PSL1GHT 名 -> PS3DK 原生 sysLv2Fs* ---- */
-/* 注意：sysFsOpen 的第4参数是 arg(const void*)、第5是 argsize（不是 mode） */
+/* PSL1GHT sysFsOpen(path,flags,&fd,arg,argsize) 的 arg 语义与 PS3DK 的 mode
+ * 不同；PS3DK 第4参是 u32 mode（O_CREAT 时用）。统一传 0666 保证新文件可写。 */
 #define sysFsOpen(path, oflags, fd, arg, argsize) \
-    sysLv2FsOpen((path), (oflags), (fd), 0, (arg), (argsize))
+    sysLv2FsOpen((path), (oflags), (fd), 0666, NULL, 0)
 #define sysFsClose(fd)                    sysLv2FsClose(fd)
 #define sysFsRead(fd, buf, len, read)     sysLv2FsRead((fd), (buf), (len), (read))
 #define sysFsWrite(fd, buf, len, written) sysLv2FsWrite((fd), (buf), (len), (written))

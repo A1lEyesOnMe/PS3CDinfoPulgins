@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "ps3dk_compat.h"   /* PS3DK 原生 API 映射：sysFs* -> sysLv2Fs* 等 */
 #include <sys/prx.h>
+#include <lv2/systime.h>    /* sysGetSystemTime */
 #include "debug.h"
 
 /*
