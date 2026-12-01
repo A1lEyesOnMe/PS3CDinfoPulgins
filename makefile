@@ -56,12 +56,17 @@ endif
 LDFLAGS += -nostartfiles
 LDFLAGS += -Wl,--gc-sections
 # 裸 PolarSSL TLS1.2 客户端（curl 已移除）
-LDFLAGS += -lnet -lsysfs -lsysmodule -llv2 -lpolarssl
+LDFLAGS += -lnet -lsysfs -lsysmodule -lpolarssl
 ifeq ($(USE_PS3DK),1)
   # PS3DK：用 lv2-prx.specs 去掉默认的 -T lv2.ld，保留重定位(-q)，
   # 用官方 PRX 链接脚本；prx-gen 后处理生成 module_info。
-  # -llv2prx 提供无 TLS 的线程 create/exit。
-  LDFLAGS += -B$(SDKLIB)/ -specs=$(SDKLIB)/lv2-prx.specs -Wl,-q -Wl,-T,$(PRX_LD) -llv2prx
+  # specs 会把 lib_lv2 规则换成 -llv2prx %(lib_lv2_executable)，
+  # 因此这里不能再显式 -llv2/-llv2prx/-lrt：显式 -llv2 会绕过 specs
+  # 拉进 librt.a(pthread.o)，其 __lv2_ppu_thread_create 与 liblv2prx 重复定义。
+  LDFLAGS += -B$(SDKLIB)/ -specs=$(SDKLIB)/lv2-prx.specs -Wl,-q -Wl,-T,$(PRX_LD)
+else
+  # 经典 PSL1GHT：显式链 liblv2
+  LDFLAGS += -llv2
 endif
 
 #------------------------------------------------------------------------------
