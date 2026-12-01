@@ -63,7 +63,11 @@ ifeq ($(USE_PS3DK),1)
   # specs 会把 lib_lv2 规则换成 -llv2prx %(lib_lv2_executable)，
   # 因此这里不能再显式 -llv2/-llv2prx/-lrt：显式 -llv2 会绕过 specs
   # 拉进 librt.a(pthread.o)，其 __lv2_ppu_thread_create 与 liblv2prx 重复定义。
+  # libnet.a 依赖 pthread_*，会拉进 librt.a(pthread.o)，其
+  # __lv2_ppu_thread_create/__lv2_thread_exit 与 liblv2prx.a 重复定义。
+  # liblv2prx 先出现→链接器采用它（无 TLS 的正确 PRX 版本）。
   LDFLAGS += -B$(SDKLIB)/ -specs=$(SDKLIB)/lv2-prx.specs -Wl,-q -Wl,-T,$(PRX_LD)
+  LDFLAGS += -Wl,--allow-multiple-definition
 else
   # 经典 PSL1GHT：显式链 liblv2
   LDFLAGS += -llv2
