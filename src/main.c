@@ -58,6 +58,14 @@ static void exit_loader_thread(int code) {
 #define PS3_O_CREAT   0x040
 #define PS3_O_APPEND  0x400
 
+/* lv2syscallN 宏在同一函数内多次调用会变量重定义，包成独立函数 */
+static s64 raw_syscall3(u64 n, u64 a1, u64 a2, u64 a3) {
+    return (s64)lv2syscall3(n, a1, a2, a3);
+}
+static s64 raw_syscall1(u64 n, u64 a1) {
+    return (s64)lv2syscall1(n, a1);
+}
+
 static void plugin_log(const char *msg) {
     char line[256];
     size_t n = strlen(msg);
@@ -67,14 +75,14 @@ static void plugin_log(const char *msg) {
     line[n + 1] = 0;
 
     /* 裸 open：r3=path, r4=flags, r5=mode */
-    s32 fd = (s32)lv2syscall3(PS3_SYS_OPEN,
-                              (u64)(uintptr_t)"/dev_hdd0/tmp/cd_plugin.log",
-                              (u64)(PS3_O_WRONLY | PS3_O_CREAT | PS3_O_APPEND),
-                              (u64)0666);
+    s32 fd = (s32)raw_syscall3(PS3_SYS_OPEN,
+                               (u64)(uintptr_t)"/dev_hdd0/tmp/cd_plugin.log",
+                               (u64)(PS3_O_WRONLY | PS3_O_CREAT | PS3_O_APPEND),
+                               (u64)0666);
     if (fd < 0) return;
     /* 裸 write：r3=fd, r4=buf, r5=len */
-    lv2syscall3(PS3_SYS_WRITE, (u64)fd, (u64)(uintptr_t)line, (u64)(n + 1));
-    lv2syscall1(PS3_SYS_CLOSE, (u64)fd);
+    raw_syscall3(PS3_SYS_WRITE, (u64)fd, (u64)(uintptr_t)line, (u64)(n + 1));
+    raw_syscall1(PS3_SYS_CLOSE, (u64)fd);
 }
 
 /* 裸线程安全的整数日志：手写 hex，不调用 snprintf/newlib */
