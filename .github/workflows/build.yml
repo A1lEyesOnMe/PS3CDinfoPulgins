@@ -42,11 +42,14 @@ jobs:
           echo "=== 3/3 Windows SDK (platform-independent PowerPC libs) ==="
           curl -fL --retry 3 -o /tmp/sdkwin.zip "$PS3DK_RELEASE/ps3-sdk-${PS3DK_VERSION}-windows-x86_64.zip"
           sudo unzip -q /tmp/sdkwin.zip -d "$INSTALL"
+          sudo chown -R "$(id -u):$(id -g)" "$INSTALL"
           rm -f /tmp/ppu.tar.xz /tmp/tools.tar.xz /tmp/sdkwin.zip
 
       - name: Locate SDK paths
         run: |
           set -euo pipefail
+          # 缓存恢复的目录属主是 root，确保 runner 可写
+          sudo chown -R "$(id -u):$(id -g)" "$INSTALL" 2>/dev/null || true
           SDK=$(find "$INSTALL" -maxdepth 2 -type d -name 'ps3-sdk-*-windows-x86_64' | head -1)
           TOOLBIN=$(dirname "$(find "$INSTALL" -type f -name prx-gen | head -1)")
           test -f "$SDK/ppu/lib/lv2-prx-crt.o"
