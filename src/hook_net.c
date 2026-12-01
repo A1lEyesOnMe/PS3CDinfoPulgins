@@ -1023,8 +1023,14 @@ static int resolve_net_export(uint32_t stub,
 #ifdef PS3DK_BUILD
     {
         const uint32_t *code = (const uint32_t *)(uintptr_t)stub;
-        uint32_t insn_lis = code[0];   /* lis r12, HI */
-        uint32_t insn_lwz = code[1];   /* lwz r12, LO(r12) */
+        /* 桩函数布局：+0 stw r2,40(r1); +4 lis r12,HI; +8 lwz r12,LO(r12) */
+        uint32_t insn_lis = code[1];   /* lis r12, HI */
+        uint32_t insn_lwz = code[2];   /* lwz r12, LO(r12) */
+        if ((insn_lis & 0xFFFF0000u) != 0x3D800000u ||
+            (insn_lwz & 0xFFFF0000u) != 0x818C0000u) {
+            debug_trace("resolve: unexpected stub prologue");
+            return -1;
+        }
         uint32_t hi = insn_lis & 0xFFFF;
         int32_t lo = (int32_t)(int16_t)(insn_lwz & 0xFFFF);
         uint64_t opd_addr = ((uint64_t)hi << 16) + (uint64_t)(int64_t)lo;
