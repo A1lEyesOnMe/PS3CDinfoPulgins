@@ -46,6 +46,70 @@ static struct {
 typedef int (*vsh_notify_t)(const char *text);
 
 /* ------------------------------------------------------------------ */
+/* 轻量 printf 格式化：不依赖 newlib stdio。
+ * VSH 插件的 worker 线程里 vsnprintf/snprintf 会因 stdio 锁（无 TLS）死锁，
+ * 实测卡在 debug_log 的 vsnprintf 处。这里手写支持日志用到的格式符：
+ * %s %d %u %x %llu %03llu，其余按字面输出。
+ * ------------------------------------------------------------------ */
+static void mini_append(char *dst, size_t cap, size_t *len, const char *src, size_t n) {
+    for (size_t i = 0; i < n && *len + 1 < cap; ++i) dst[(*len)++] = src[i];
+    dst[*len] = 0;
+}
+
+static void mini_num(char *dst, size_t cap, size_t *len, uint64_t v, int base, int pad) {
+    char tmp[24];
+    int n = 0;
+    static const char *digits = "0123456789abcdef";
+    do { tmp[n++] = digits[v % (uint64_t)base]; v /= (uint64_t)base; } while (v);
+    while (n < pad && *len + 1 < cap) dst[(*len)++] = '0';
+    while (n > 0 && *len + 1 < cap) dst[(*len)++] = tmp[--n];
+    dst[*len] = 0;
+}
+
+static void mini_vformat(char *out, size_t cap, const char *fmt, va_list ap) {
+    size_t len = 0;
+    out[0] = 0;
+    for (const char *p = fmt; *p && len + 1 < cap; ++p) {
+        if (*p != '%') { out[len++] = *p; continue; }
+        ++p;
+        if (!*p) break;
+        int pad = 0;
+        while (*p >= '0' && *p <= '9') { pad = pad * 10 + (*p - '0'); ++p; }
+        int is_long = 0;
+        if (*p == 'l') { is_long = 1; ++p; if (*p == 'l') ++p; }  /* %lu / %llu */
+        char c = *p;
+        switch (c) {
+        case 's': {
+            const char *s = va_arg(ap, const char *);
+            if (!s) s = "(null)";
+            mini_append(out, cap, &len, s, strlen(s));
+            break;
+        }
+        case 'd': {
+            int v = va_arg(ap, int);
+            if (v < 0 && len + 1 < cap) { out[len++] = '-'; v = -v; }
+            mini_num(out, cap, &len, (uint64_t)v, 10, pad);
+            break;
+        }
+        case 'u':
+            mini_num(out, cap, &len,
+                     is_long ? va_arg(ap, uint64_t) : (uint64_t)va_arg(ap, unsigned int),
+                     10, pad);
+            break;
+        case 'x':
+            mini_num(out, cap, &len,
+                     is_long ? va_arg(ap, uint64_t) : (uint64_t)va_arg(ap, unsigned int),
+                     16, pad);
+            break;
+        default:
+            if (len + 1 < cap) out[len++] = c;
+            break;
+        }
+    }
+    out[len] = 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* 原生追踪探针：直接用 sysLv2FsWrite 写 cd_plugin.log，不依赖 debug 状态，
  * 也不引用 VSH 内部函数。用于定位 VSH 裸线程环境下的阻塞点。           */
 /* ------------------------------------------------------------------ */
@@ -159,7 +223,7 @@ void debug_notify(const char *format, ...) {
     char text[256];
     va_list args;
     va_start(args, format);
-    vsnprintf(text, sizeof(text), format, args);
+    mini_vformat(text, sizeof(text), format, args);
     va_end(args);
 
     /* XMB 屏幕通知（单参数 notify 包装，OPD 见文件头注释）。
@@ -190,26 +254,30 @@ void debug_notify_icon(const char *text, int icon_type) {
 void debug_log(int level, const char *format, ...) {
     if (!debug_initialized || level > debug_level) return;
 
-    /* 99 轨 TOC 串约 700 字节，512 会静默截断——留足余量 */
+    /* 99 轨 TOC 串约 700 字节，留足余量。用 mini 格式化器避免 newlib stdio
+     * 的锁（VSH 裸线程无 TLS 会在 vsnprintf 死锁）。 */
     char text[1024];
     va_list args;
     va_start(args, format);
-    vsnprintf(text, sizeof(text), format, args);
+    mini_vformat(text, sizeof(text), format, args);
     va_end(args);
 
-    /* 写入调试日志（行首带开机秒数，便于把日志与用户操作对齐） */
     int fd;
-    if (sysFsOpen("/dev_hdd0/tmp/cd_plugin_debug.log",
-                  SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND, &fd, NULL, 0) == 0) {
+    if (sysLv2FsOpen("/dev_hdd0/tmp/cd_plugin_debug.log",
+                     SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
+                     &fd, 0666, NULL, 0) == 0) {
         char log_line[1200];
+        size_t len = 0;
         const char *level_str = (level == DEBUG_LEVEL_ERROR) ? "ERROR" :
                                (level == DEBUG_LEVEL_INFO) ? "INFO" : "VERBOSE";
-        uint64_t us = sysGetSystemTime();
-        snprintf(log_line, sizeof(log_line), "[%llu.%03llu][%s] %s\n",
-                 us / 1000000ULL, (us / 1000ULL) % 1000ULL,
-                 level_str, text);
-        uint64_t written;
-        sysFsWrite(fd, log_line, strlen(log_line), &written);
-        sysFsClose(fd);
+        mini_append(log_line, sizeof(log_line), &len, "[", 1);
+        mini_append(log_line, sizeof(log_line), &len, level_str, strlen(level_str));
+        mini_append(log_line, sizeof(log_line), &len, "] ", 2);
+        mini_append(log_line, sizeof(log_line), &len, text, strlen(text));
+        mini_append(log_line, sizeof(log_line), &len, "\n", 1);
+        uint64_t written = 0;
+        sysLv2FsWrite(fd, log_line, len, &written);
+        sysLv2FsFsync(fd);
+        sysLv2FsClose(fd);
     }
 }
