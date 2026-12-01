@@ -101,9 +101,7 @@ jobs:
           make -B > /tmp/plugin_build.log 2>&1
           RC=$?
           echo "::error::=== PLUGIN BUILD RC=$RC ==="
-          grep -iE 'error:|undefined reference|cannot find|No such file|not found|Error [0-9]' /tmp/plugin_build.log | head -20 | sed 's/^/::error::/'
-          echo "::error::--- tail ---"
-          tail -20 /tmp/plugin_build.log | sed 's/^/::error::/'
+          awk '{print "::error::" $0}' /tmp/plugin_build.log | tail -40
           exit $RC
 
       - name: Verify artifact format
