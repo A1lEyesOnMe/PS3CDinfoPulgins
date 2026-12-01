@@ -1066,6 +1066,7 @@ static int resolve_net_export(uint32_t stub,
 
 static int write_process_memory(void *address, const void *data, size_t size) {
     s32 result;
+    debug_trace("wpm: enter");
 
     /*
      * Cobra/Mamba 等 CFW 的 PS3MAPI set-process-memory 能写 RX 页面。
@@ -1082,10 +1083,28 @@ static int write_process_memory(void *address, const void *data, size_t size) {
                 (u64)data,
                 (u64)size);
     result = (s32)p1;
+    {
+        char m[96];
+        int n = 0;
+        const char *p = "wpm: sc8 rc=0x";
+        while (*p) m[n++] = *p++;
+        uint64_t v = (uint64_t)(u32)result;
+        for (int s = 28; s >= 0; s -= 4) {
+            unsigned nib = (unsigned)((v >> s) & 0xF);
+            m[n++] = nib < 10 ? (char)('0' + nib) : (char)('a' + nib - 10);
+        }
+        m[n] = 0;
+        debug_trace(m);
+    }
     if (result != 0) return -1;
-
-    if (memcmp(address, data, size) != 0) return -1;
+    debug_trace("wpm: before memcmp");
+    if (memcmp(address, data, size) != 0) {
+        debug_trace("wpm: memcmp MISMATCH");
+        return -1;
+    }
+    debug_trace("wpm: before icache flush");
     flush_instruction_cache(address, size);
+    debug_trace("wpm: done");
     return 0;
 }
 
@@ -1172,8 +1191,7 @@ int hook_net_init(void) {
         m[n] = 0;
         debug_trace(m);
     }
-    debug_trace("hook: probe only, skip patch");
-    return -1;  /* 探针版本：只观察地址，不执行写内存 */
+    debug_trace("hook: addresses OK, proceed to patch");
     if ((hooked_recv_descriptor->entry >> 32) != 0 ||
         (hooked_recv_descriptor->toc >> 32) != 0 ||
         (hooked_send_descriptor->entry >> 32) != 0 ||
@@ -1184,7 +1202,8 @@ int hook_net_init(void) {
     }
 
     /* ===== Hook recv ===== */
-    
+    debug_trace("hook: stage recv trampoline");
+
     /* 保存recv原始指令 */
     memcpy(recv_original_instructions, original_recv_entry,
            sizeof(recv_original_instructions));
@@ -1208,7 +1227,8 @@ int hook_net_init(void) {
     recv_trampoline_descriptor.toc = recv_toc;
     recv_trampoline_descriptor.environment = 0;
     
-    /* 修改recv开头跳转到hooked_recv */
+    /* 修改recv开头跳转到hooked_recv —— 写 vsh text，最高危 */
+    debug_trace("hook: stage recv entry patch (vsh text)");
     ppc_load_toc_and_jump(recv_hook_jump,
                           (void *)(uintptr_t)hooked_recv_descriptor->entry,
                           hooked_recv_descriptor->toc);
@@ -1220,7 +1240,8 @@ int hook_net_init(void) {
     }
 
     /* ===== Hook send ===== */
-    
+    debug_trace("hook: stage send");
+
     /* 保存send原始指令 */
     memcpy(send_original_instructions, original_send_entry,
            sizeof(send_original_instructions));
