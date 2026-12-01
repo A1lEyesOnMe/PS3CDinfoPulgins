@@ -115,10 +115,11 @@ jobs:
           python3 - <<'PY'
           import struct
           d = open('ps3_cd_info_plugin.sprx','rb').read()
-          assert d[:4] == b'SCE\x00', 'not a SELF'
+          attr = struct.unpack('>H', d[8:10])[0]
           off = struct.unpack('>Q', d[0x18:0x20])[0]
           etype = struct.unpack('>H', d[off+0x10:off+0x12])[0]
-          print(f'inner e_type=0x{etype:x}')
+          print(f'::error::VERIFY SIZE={len(d)} MAGIC={d[:4]} ATTR=0x{attr:x} ELFOFF=0x{off:x} INNER_MAGIC={d[off:off+4]} ETYPE=0x{etype:x}')
+          assert d[:4] == b'SCE\x00', 'not a SELF'
           assert etype == 0xffa4, f'expected ET_PRSX(0xffa4), got {etype:#x}'
           print('OK: official PRX format')
           PY
