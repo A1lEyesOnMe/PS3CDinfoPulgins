@@ -101,8 +101,11 @@ jobs:
           set +e
           make -B > /tmp/plugin_build.log 2>&1
           RC=$?
-          echo "::error::=== PLUGIN BUILD RC=$RC ==="
-          echo "::error::LINKERR: $(sed -n '40,58p' /tmp/plugin_build.log | tr '\n' '|')"
+          if [ $RC -ne 0 ]; then
+            echo "::error::=== PLUGIN BUILD FAILED rc=$RC ==="
+            echo "::error::LINKERR: $(grep -iE 'error:|undefined|cannot|not found' /tmp/plugin_build.log | tail -15 | tr '\n' '|')"
+          fi
+          tail -5 /tmp/plugin_build.log
           exit $RC
 
       - name: Verify artifact format

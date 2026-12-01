@@ -55,9 +55,10 @@ LDFLAGS += -Wl,--gc-sections
 # 裸 PolarSSL TLS1.2 客户端（curl 已移除）
 LDFLAGS += -lnet -lsysfs -lsysmodule -llv2 -lpolarssl
 ifeq ($(USE_PS3DK),1)
-  # PS3DK：保留重定位(-q)、用官方 PRX 链接脚本；prx-gen 后处理生成 module_info
-  # -llv2prx 必须在其他库前（提供无 TLS 的线程 create/exit）
-  LDFLAGS += -Wl,-q -Wl,-T,$(PRX_LD) -llv2prx
+  # PS3DK：用 lv2-prx.specs 去掉默认的 -T lv2.ld，保留重定位(-q)，
+  # 用官方 PRX 链接脚本；prx-gen 后处理生成 module_info。
+  # -llv2prx 提供无 TLS 的线程 create/exit。
+  LDFLAGS += -B$(SDKLIB)/ -specs=$(SDKLIB)/lv2-prx.specs -Wl,-q -Wl,-T,$(PRX_LD) -llv2prx
 endif
 
 #------------------------------------------------------------------------------
