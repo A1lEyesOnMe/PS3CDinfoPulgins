@@ -58,6 +58,10 @@ ifeq ($(USE_PS3DK),1)
   # 用于二分"插件存在/worker/网络初始化"哪一步会让 XMB 卡在开机动画。
   ifneq ($(ENABLE_PROBE_LEVEL),)
     CFLAGS += -DPS3_PROBE_LEVEL=$(ENABLE_PROBE_LEVEL)
+    # 4 级探针要跑 hook 只读自检，但绝不能写内存
+    ifeq ($(ENABLE_PROBE_LEVEL),4)
+      CFLAGS += -DPS3DK_SAFE_MODE
+    endif
   endif
   ifeq ($(ENABLE_PROBE_ONLY),1)
     CFLAGS += -DPS3_PROBE_LEVEL=1

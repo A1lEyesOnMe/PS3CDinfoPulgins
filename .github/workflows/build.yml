@@ -99,7 +99,7 @@ jobs:
           export PSL1GHT="$SDK"
           export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$TOOLBIN:$PATH"
           set +e
-          make -B ENABLE_PROBE_LEVEL=2 > /tmp/plugin_build.log 2>&1
+          make -B ENABLE_PROBE_LEVEL=3 > /tmp/plugin_build.log 2>&1
           RC=$?
           if [ $RC -ne 0 ]; then
             echo "::error::=== PLUGIN BUILD FAILED rc=$RC ==="

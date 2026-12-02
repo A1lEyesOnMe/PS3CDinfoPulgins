@@ -30,9 +30,15 @@
  *   0 = 完整插件
  *   1 = module_start 只写日志后退出
  *   2 = 只起 worker 线程（不调 mb_cache_init、不装 hook）
+ *   3 = worker + debug_init + mb_cache_init（不装 hook）
+ *   4 = 同 3，再跑 hook 只读自检（配合 ENABLE_PROBE_LEVEL=4 自动加 SAFE_MODE）
  */
 #ifndef PS3_PROBE_LEVEL
 #define PS3_PROBE_LEVEL 0
+#endif
+
+#if PS3_PROBE_LEVEL >= 1
+static void probe_log(const char *msg);
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -50,7 +56,7 @@ s32 module_stop(size_t args, void *argp) __attribute__((alias("_ps3_cd_info_stop
 /* 启动日志（用 PS3DK 原生 sysLv2FsWrite，worker 线程有 TLS 可用）       */
 /* ------------------------------------------------------------------ */
 
-#if PS3_PROBE_LEVEL == 0
+#if PS3_PROBE_LEVEL == 0 || PS3_PROBE_LEVEL >= 3
 static void plugin_log(const char *msg) {
     s32 fd;
     u64 written = 0;
@@ -77,17 +83,27 @@ static void plugin_worker(uint64_t arg) {
     (void)arg;
 
     plugin_log("PS3 CD Info Plugin starting...");
+#if PS3_PROBE_LEVEL >= 3
+    probe_log("PROBE L3: worker entered\n");
+#endif
 
     /* 初始化调试系统（已改为 VSH 安全：无 flash 读取、无 VSH notify 跳转） */
     debug_init(DEBUG_LEVEL_INFO);
     debug_notify("CD Info Plugin: Starting...");
+#if PS3_PROBE_LEVEL >= 3
+    probe_log("PROBE L3: debug_init done\n");
+#endif
 
     /* 初始化缓存（内部 sysModuleLoad(NET) + netInitialize）——加探针定位阻塞点 */
     debug_trace("worker: before mb_cache_init");
     mb_cache_init();
     debug_trace("worker: after mb_cache_init");
     plugin_log("Cache initialized");
+#if PS3_PROBE_LEVEL >= 3
+    probe_log("PROBE L3: mb_cache_init done\n");
+#endif
 
+#if PS3_PROBE_LEVEL == 0 || PS3_PROBE_LEVEL >= 4
     /* 安装网络 hook（探针版：只解析地址、不写内存，确认安全后再启用打补丁） */
     if (hook_net_init() < 0) {
         plugin_log("hook_net_init returned <0 (probe mode)");
@@ -95,16 +111,23 @@ static void plugin_worker(uint64_t arg) {
     } else {
         plugin_log("Network hook installed");
     }
+#else
+    plugin_log("PROBE L3: hook_net_init skipped");
+    probe_log("PROBE L3: hook_net_init skipped\n");
+#endif
     debug_log(DEBUG_LEVEL_INFO, "Network hook stage done");
 
     plugin_log("Plugin started successfully");
+#if PS3_PROBE_LEVEL >= 3
+    probe_log("PROBE L3: entering resident loop\n");
+#endif
 
     /* worker 常驻：hook 需要它保持存活，1 秒休眠循环 */
     for (;;) {
         sys_timer_usleep(1000000);
     }
 }
-#endif /* PS3_PROBE_LEVEL == 0 */
+#endif /* PS3_PROBE_LEVEL == 0 || >= 3 */
 
 /* ------------------------------------------------------------------ */
 /* 最小存在性探针（PS3_PROBE_LEVEL 1/2）                                */
