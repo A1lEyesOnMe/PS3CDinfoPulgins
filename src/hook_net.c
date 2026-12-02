@@ -24,6 +24,11 @@
 #include "amg_response.h"
 #include "debug.h"
 
+/* 探针级别由 makefile 的 ENABLE_PROBE_LEVEL 传入；0 = 完整插件 */
+#ifndef PS3_PROBE_LEVEL
+#define PS3_PROBE_LEVEL 0
+#endif
+
 /* ------------------------------------------------------------------ */
 /* 全局状态                                                              */
 /* ------------------------------------------------------------------ */
@@ -1629,48 +1634,64 @@ static int write_primitive_self_test(void) {
     int api_text_ok = 0, api_rw_ok = 0;
     int native_text_ok = 0, native_rw_ok = 0;
 
-    /* A 档：PS3MAPI。RX（.text）与 RW（.bss）各验一次：
-     * OPD 劫持只需要写 vsh 的 RW 段，.text 回退才需要 RX。
-     * 探针区初值为 0，与 pattern 必然不同，不会假阳性。 */
-    if (ps3mapi_available()) {
-        s32 rc_text = ps3mapi_write_mem(write_probe_canary, pat_api,
-                                        sizeof(pat_api));
-        memset(back, 0, sizeof(back));
-        memcpy(back, write_probe_canary, sizeof(back));
-        api_text_ok = (memcmp(back, pat_api, sizeof(pat_api)) == 0);
+    debug_log(DEBUG_LEVEL_INFO, "probe: pid=0x%x rw_canary=0x%x",
+              (u32)sysProcessGetPid(),
+              (u32)(uintptr_t)write_probe_canary_rw);
 
+    /*
+     * 先验 RW（.bss）：OPD 劫持实际写的就是 vsh 的 RW 段。
+     * L5 探针只做这一项，并且完全跳过 RX（.text）——上一版整包在
+     * text 探针前后卡死 XMB，需要单独隔离。
+     */
+    if (ps3mapi_available()) {
+        debug_trace("probe A rw begin");
         s32 rc_rw = ps3mapi_write_mem(write_probe_canary_rw, pat_api,
                                       sizeof(pat_api));
         memset(back, 0, sizeof(back));
         memcpy(back, write_probe_canary_rw, sizeof(back));
         api_rw_ok = (memcmp(back, pat_api, sizeof(pat_api)) == 0);
-
-        debug_log(DEBUG_LEVEL_INFO,
-                  "probe A ps3mapi text rc=0x%x %s, rw rc=0x%x %s",
-                  (u32)rc_text, api_text_ok ? "OK" : "MISMATCH",
+        debug_trace("probe A rw end");
+        debug_log(DEBUG_LEVEL_INFO, "probe A ps3mapi rw rc=0x%x %s",
                   (u32)rc_rw, api_rw_ok ? "OK" : "MISMATCH");
+
+#if PS3_PROBE_LEVEL != 5
+        debug_trace("probe A text begin");
+        s32 rc_text = ps3mapi_write_mem(write_probe_canary, pat_api,
+                                        sizeof(pat_api));
+        memset(back, 0, sizeof(back));
+        memcpy(back, write_probe_canary, sizeof(back));
+        api_text_ok = (memcmp(back, pat_api, sizeof(pat_api)) == 0);
+        debug_trace("probe A text end");
+        debug_log(DEBUG_LEVEL_INFO, "probe A ps3mapi text rc=0x%x %s",
+                  (u32)rc_text, api_text_ok ? "OK" : "MISMATCH");
+#endif
     } else {
         debug_trace("probe A skipped: no PS3MAPI");
     }
 
-    /* B 档：原生 201，同样 RX / RW 各验一次 */
+    /* B 档：原生 201，同样先 RW */
     {
-        s32 rc_text = native_write_mem(write_probe_canary, pat_native,
-                                       sizeof(pat_native));
-        memset(back, 0, sizeof(back));
-        memcpy(back, write_probe_canary, sizeof(back));
-        native_text_ok = (memcmp(back, pat_native, sizeof(pat_native)) == 0);
-
+        debug_trace("probe B rw begin");
         s32 rc_rw = native_write_mem(write_probe_canary_rw, pat_native,
                                      sizeof(pat_native));
         memset(back, 0, sizeof(back));
         memcpy(back, write_probe_canary_rw, sizeof(back));
         native_rw_ok = (memcmp(back, pat_native, sizeof(pat_native)) == 0);
-
-        debug_log(DEBUG_LEVEL_INFO,
-                  "probe B native201 text rc=0x%x %s, rw rc=0x%x %s",
-                  (u32)rc_text, native_text_ok ? "OK" : "MISMATCH",
+        debug_trace("probe B rw end");
+        debug_log(DEBUG_LEVEL_INFO, "probe B native201 rw rc=0x%x %s",
                   (u32)rc_rw, native_rw_ok ? "OK" : "MISMATCH");
+
+#if PS3_PROBE_LEVEL != 5
+        debug_trace("probe B text begin");
+        s32 rc_text = native_write_mem(write_probe_canary, pat_native,
+                                       sizeof(pat_native));
+        memset(back, 0, sizeof(back));
+        memcpy(back, write_probe_canary, sizeof(back));
+        native_text_ok = (memcmp(back, pat_native, sizeof(pat_native)) == 0);
+        debug_trace("probe B text end");
+        debug_log(DEBUG_LEVEL_INFO, "probe B native201 text rc=0x%x %s",
+                  (u32)rc_text, native_text_ok ? "OK" : "MISMATCH");
+#endif
         debug_log(DEBUG_LEVEL_INFO, "probe B seen[0]=0x%x want=0x%x",
                   (u32)back[0], (u32)pat_native[0]);
     }
@@ -2029,6 +2050,14 @@ int hook_net_init(void) {
         original_send_entry = NULL;
         return -1;
     }
+
+#if PS3_PROBE_LEVEL == 5
+    /* L5 只验证 RW 写原语：拿到结果就退出，绝不安装 hook */
+    debug_trace("probe L5: RW write probe done, skip patching");
+    original_recv_entry = NULL;
+    original_send_entry = NULL;
+    return -1;
+#endif
 
     hook_send_only = hook_send_only_requested();
     if (hook_send_only) {
