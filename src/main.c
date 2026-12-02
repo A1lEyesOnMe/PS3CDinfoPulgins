@@ -40,6 +40,7 @@ s32 module_stop(size_t args, void *argp) __attribute__((alias("_ps3_cd_info_stop
 /* 启动日志（用 PS3DK 原生 sysLv2FsWrite，worker 线程有 TLS 可用）       */
 /* ------------------------------------------------------------------ */
 
+#ifndef PS3_PROBE_ONLY
 static void plugin_log(const char *msg) {
     s32 fd;
     u64 written = 0;
@@ -93,6 +94,35 @@ static void plugin_worker(uint64_t arg) {
         sys_timer_usleep(1000000);
     }
 }
+#endif /* !PS3_PROBE_ONLY */
+
+/* ------------------------------------------------------------------ */
+/* 最小存在性探针（ENABLE_PROBE_ONLY）                                   */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 只证明"插件被 Cobra 加载、module_start 能执行"，然后立刻返回 resident。
+ * 不起 worker、不调 mb_cache_init、不装任何 hook——用来隔离"插件存在本身"
+ * 是否会导致 XMB 卡在开机动画。
+ *
+ * 刻意不用栈缓冲、不用 stdio：Cobra 的 loader 线程是 4KB 栈且无 TLS。
+ */
+#ifdef PS3_PROBE_ONLY
+static void probe_log_once(void) {
+    static const char msg[] =
+        "PROBE: ps3_cd_info module_start entered (log-only build)\n";
+    s32 fd;
+    u64 written = 0;
+
+    if (sysLv2FsOpen("/dev_hdd0/tmp/cd_probe.log",
+                     SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
+                     &fd, 0666, NULL, 0) == 0) {
+        sysLv2FsWrite(fd, msg, sizeof(msg) - 1, &written);
+        sysLv2FsFsync(fd);
+        sysLv2FsClose(fd);
+    }
+}
+#endif
 
 /* ------------------------------------------------------------------ */
 /* module_start / module_stop                                           */
@@ -102,6 +132,12 @@ s32 _ps3_cd_info_start(size_t args, void *argp) {
     (void)args;
     (void)argp;
 
+#ifdef PS3_PROBE_ONLY
+    probe_log_once();
+    lv2syscall1(41, (u64)SYS_PRX_RESIDENT);
+    __builtin_unreachable();
+    return SYS_PRX_RESIDENT;
+#else
     sys_ppu_thread_t tid;
     int rc = sys_ppu_thread_create(&tid, plugin_worker, 0, 2000, 0x4000,
                                    SYS_PPU_THREAD_CREATE_JOINABLE, "cd_info_worker");
@@ -111,6 +147,7 @@ s32 _ps3_cd_info_start(size_t args, void *argp) {
     lv2syscall1(41, (u64)SYS_PRX_RESIDENT);
     __builtin_unreachable();
     return SYS_PRX_RESIDENT;
+#endif
 }
 
 s32 _ps3_cd_info_stop(size_t args, void *argp) {
