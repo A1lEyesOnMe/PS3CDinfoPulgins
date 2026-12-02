@@ -1502,17 +1502,26 @@ static int ps3mapi_available(void) {
     return ps3mapi_core() >= PS3MAPI_CORE_MINVERSION;
 }
 
-/* PS3MAPI 档：参数序与 ps3mapi-lib 原文一致 (pid, addr, buf, size)。 */
+/*
+ * PS3MAPI 档：参数序与 ps3mapi-lib 原文一致 (pid, addr, buf, size)。
+ *
+ * 注意：先把 pid 取到局部变量，再发 syscall8。sysProcessGetPid() 本身也是
+ * lv2syscall 宏，直接嵌进 lv2syscall6 的参数里会让内层 sc 覆盖外层已经
+ * 摆好的 r3（0x7777），SET 实际变成 syscall8(opcode=pid) —— 内核不认，
+ * 返回 0 但一个字节都不写。原生 201 同一个坑会退化成 ESRCH。
+ */
 static s32 ps3mapi_write_mem(void *address, const void *data, size_t size) {
+    u64 pid = (u64)(u32)sysProcessGetPid();
     lv2syscall6(8, SYSCALL8_OPCODE_PS3MAPI, PS3MAPI_OPCODE_SET_PROC_MEM,
-                (u64)(u32)sysProcessGetPid(), (u64)(uintptr_t)address,
+                pid, (u64)(uintptr_t)address,
                 (u64)(uintptr_t)data, (u64)size);
     return_to_user_prog(s32);
 }
 
 static s32 ps3mapi_read_mem(void *address, void *buf, size_t size) {
+    u64 pid = (u64)(u32)sysProcessGetPid();
     lv2syscall6(8, SYSCALL8_OPCODE_PS3MAPI, PS3MAPI_OPCODE_GET_PROC_MEM,
-                (u64)(u32)sysProcessGetPid(), (u64)(uintptr_t)address,
+                pid, (u64)(uintptr_t)address,
                 (u64)(uintptr_t)buf, (u64)size);
     return_to_user_prog(s32);
 }
@@ -1522,13 +1531,15 @@ static s32 ps3mapi_read_mem(void *address, void *buf, size_t size) {
  * 与 PS3MAPI 的 (pid, addr, buf, size) 相反，抄的时候别顺手改错。
  */
 static s32 native_write_mem(void *address, const void *data, size_t size) {
-    lv2syscall4(LV2_SC_PROC_WRITE_MEM, (u64)(u32)sysProcessGetPid(),
+    u64 pid = (u64)(u32)sysProcessGetPid();
+    lv2syscall4(LV2_SC_PROC_WRITE_MEM, pid,
                 (u64)(uintptr_t)address, (u64)size, (u64)(uintptr_t)data);
     return_to_user_prog(s32);
 }
 
 static s32 native_read_mem(void *address, void *buf, size_t size) {
-    lv2syscall4(LV2_SC_PROC_READ_MEM, (u64)(u32)sysProcessGetPid(),
+    u64 pid = (u64)(u32)sysProcessGetPid();
+    lv2syscall4(LV2_SC_PROC_READ_MEM, pid,
                 (u64)(uintptr_t)address, (u64)size, (u64)(uintptr_t)buf);
     return_to_user_prog(s32);
 }
@@ -1640,7 +1651,6 @@ static int write_primitive_self_test(void) {
         0xCAFEBABEu, 0xDEADBEEFu, 0x1234ABCDu,
         0x5678EF01u, 0x0F1E2D3Cu, 0xA5A5A5A5u
     };
-    uint32_t back[6];
     int api_text_ok = 0, api_rw_ok = 0;
     int native_text_ok = 0, native_rw_ok = 0;
 
@@ -1664,9 +1674,8 @@ static int write_primitive_self_test(void) {
         s32 rc_rw = ps3mapi_write_mem(write_probe_canary_rw,
                                       (const void *)src,
                                       sizeof(pat_api));
-        memset(back, 0, sizeof(back));
-        memcpy(back, write_probe_canary_rw, sizeof(back));
-        api_rw_ok = (memcmp(back, pat_api, sizeof(pat_api)) == 0);
+        api_rw_ok = (readback_matches(write_probe_canary_rw, pat_api,
+                                      sizeof(pat_api)) == 0);
         debug_trace("probe A rw end");
         debug_log(DEBUG_LEVEL_INFO, "probe A ps3mapi rw rc=0x%x %s",
                   (u32)rc_rw, api_rw_ok ? "OK" : "MISMATCH");
@@ -1676,9 +1685,8 @@ static int write_primitive_self_test(void) {
         s32 rc_text = ps3mapi_write_mem(write_probe_canary,
                                         (const void *)src,
                                         sizeof(pat_api));
-        memset(back, 0, sizeof(back));
-        memcpy(back, write_probe_canary, sizeof(back));
-        api_text_ok = (memcmp(back, pat_api, sizeof(pat_api)) == 0);
+        api_text_ok = (readback_matches(write_probe_canary, pat_api,
+                                        sizeof(pat_api)) == 0);
         debug_trace("probe A text end");
         debug_log(DEBUG_LEVEL_INFO, "probe A ps3mapi text rc=0x%x %s",
                   (u32)rc_text, api_text_ok ? "OK" : "MISMATCH");
@@ -1697,9 +1705,8 @@ static int write_primitive_self_test(void) {
         s32 rc_rw = native_write_mem(write_probe_canary_rw,
                                      (const void *)src,
                                      sizeof(pat_native));
-        memset(back, 0, sizeof(back));
-        memcpy(back, write_probe_canary_rw, sizeof(back));
-        native_rw_ok = (memcmp(back, pat_native, sizeof(pat_native)) == 0);
+        native_rw_ok = (readback_matches(write_probe_canary_rw, pat_native,
+                                         sizeof(pat_native)) == 0);
         debug_trace("probe B rw end");
         debug_log(DEBUG_LEVEL_INFO, "probe B native201 rw rc=0x%x %s",
                   (u32)rc_rw, native_rw_ok ? "OK" : "MISMATCH");
@@ -1709,15 +1716,12 @@ static int write_primitive_self_test(void) {
         s32 rc_text = native_write_mem(write_probe_canary,
                                        (const void *)src,
                                        sizeof(pat_native));
-        memset(back, 0, sizeof(back));
-        memcpy(back, write_probe_canary, sizeof(back));
-        native_text_ok = (memcmp(back, pat_native, sizeof(pat_native)) == 0);
+        native_text_ok = (readback_matches(write_probe_canary, pat_native,
+                                           sizeof(pat_native)) == 0);
         debug_trace("probe B text end");
         debug_log(DEBUG_LEVEL_INFO, "probe B native201 text rc=0x%x %s",
                   (u32)rc_text, native_text_ok ? "OK" : "MISMATCH");
 #endif
-        debug_log(DEBUG_LEVEL_INFO, "probe B seen[0]=0x%x want=0x%x",
-                  (u32)back[0], (u32)pat_native[0]);
     }
 
     /* OPD 路线优先：以 RW 探针为准 */
