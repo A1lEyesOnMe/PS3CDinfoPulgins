@@ -1827,6 +1827,14 @@ static int write_process_memory(void *address, const void *data, size_t size) {
 }
 
 /*
+ * 对外暴露的写原语。数据补丁（amg_patch.c）只需要写 x3_amgsdk 的 rodata
+ * 和代码常量，不走插件内部的补丁/回滚逻辑，因此直接转发到这里。
+ */
+int hook_mem_write(void *address, const void *data, size_t size) {
+    return write_process_memory(address, data, size);
+}
+
+/*
  * 打入口补丁时的写入顺序：让"中间态"本身也仍可执行。
  *
  * 这 6 条指令会被活线程随时执行，4 字节写入做不到原子，只能挑一个中间态

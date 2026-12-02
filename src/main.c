@@ -5,7 +5,7 @@
  *   - 无 TLS 区、4KB 栈、返回地址是毒化的 0xBADADD00
  *   - 不能正常 return，必须用 syscall 41 结束 loader 线程
  * 因此入口只做两件事：起一个带 TLS 的 worker 线程，然后裸 syscall 41 退出。
- * 所有实际初始化（日志、缓存、网络 hook）都在 worker 线程上完成。
+ * 所有实际初始化（日志、缓存、AMG 服务线程）都在 worker 线程上完成。
  */
 #include <stdio.h>
 #include <string.h>
@@ -20,7 +20,7 @@
 #include <sys/prx.h>
 #include <sys/timer.h>       /* sys_timer_usleep */
 #include <sys/ppu_thread.h>  /* sys_ppu_thread_create, SYS_PPU_THREAD_CREATE_JOINABLE */
-#include "hook_net.h"
+#include "amg_server.h"
 #include "musicbrainz.h"
 #include "amg_response.h"
 #include "debug.h"
@@ -104,28 +104,31 @@ static void plugin_worker(uint64_t arg) {
 #endif
 
 #if PS3_PROBE_LEVEL == 0 || PS3_PROBE_LEVEL >= 4
-    /* 安装网络 hook（探针版：只解析地址、不写内存，确认安全后再启用打补丁） */
-    if (hook_net_init() < 0) {
-        plugin_log("hook_net_init returned <0 (probe mode)");
-        /* 探针阶段不 return，继续走到 started，便于观察完整链路 */
+    /*
+     * 不再安装任何 vsh 代码 hook：改为给固件 x3_amgsdk 打两处数据补丁，
+     * 并在 127.0.0.1:8790 起监听应答 AMG 查询（补丁重试与 accept 都在
+     * 该线程内完成，本函数不阻塞）。
+     */
+    if (amg_server_start() < 0) {
+        plugin_log("amg_server_start failed");
     } else {
-        plugin_log("Network hook installed");
+        plugin_log("AMG server thread started");
     }
 #else
-    plugin_log("PROBE L3: hook_net_init skipped");
-    probe_log("PROBE L3: hook_net_init skipped\n");
+    plugin_log("PROBE L3: amg_server_start skipped");
+    probe_log("PROBE L3: amg_server_start skipped\n");
 #endif
 #if PS3_PROBE_LEVEL >= 3
-    probe_log("PROBE: hook_net_init returned\n");
+    probe_log("PROBE: amg_server_start returned\n");
 #endif
-    debug_log(DEBUG_LEVEL_INFO, "Network hook stage done");
+    debug_log(DEBUG_LEVEL_INFO, "AMG server stage done");
 
     plugin_log("Plugin started successfully");
 #if PS3_PROBE_LEVEL >= 3
     probe_log("PROBE L3: entering resident loop\n");
 #endif
 
-    /* worker 常驻：hook 需要它保持存活，1 秒休眠循环 */
+    /* worker 常驻：AMG 监听线程独立运行，这里只维持模块不被回收，1 秒休眠循环 */
     for (;;) {
         sys_timer_usleep(1000000);
     }

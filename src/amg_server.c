@@ -1,0 +1,277 @@
+#include <stdint.h>
+#include <string.h>
+#include <stdio.h>
+
+/* PSL1GHT 的 syscall 宏在严格 C99 下仍使用 GNU asm 拼写 */
+#if defined(__STRICT_ANSI__)
+#define asm __asm__
+#endif
+
+#include "ps3dk_compat.h"
+#include <net/net.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <ppu-lv2.h>
+#include <sys/thread.h>
+
+#include "amg_server.h"
+#include "amg_patch.h"
+#include "toc_reader.h"
+#include "musicbrainz.h"
+#include "amg_response.h"
+#include "formatter.h"
+#include "debug.h"
+
+/* ------------------------------------------------------------------ */
+/* 常量与缓冲                                                            */
+/* ------------------------------------------------------------------ */
+
+#define AMG_LISTEN_PORT       8790   /* 与 amg_patch_port 写入的端口一致 */
+#define AMG_PATCH_TRIES       30     /* x3_amgsdk 在开机时加载，这里只兜慢启动 */
+#define AMG_RETRY_US          (2ULL * 1000 * 1000)
+#define AMG_LISTEN_RETRIES    30
+#define AMG_REQUEST_MAX       2048
+#define AMG_RECV_TIMEOUT_US   (500 * 1000)
+
+/* 休眠用裸 syscall 141（与 musicbrainz.c 的 mb_sleep_us 一致），
+ * 避免依赖 <sys/timer.h> 在 VSH 裸线程下的实现。 */
+#define AMG_SLEEP_SYSCALL     141
+
+/* 构建缓冲全部静态：监听线程栈只有 64KB，AMG 构建的 arena 峰值可达 256KB */
+static unsigned char amg_scratch[AMG_MIN_SCRATCH_SIZE];
+static unsigned char amg_body[AMG_RECOMMENDED_BUF_SIZE];
+static AmgTrack      amg_tracks[AMG_MAX_TRACKS];
+
+/* ------------------------------------------------------------------ */
+/* 工具函数                                                              */
+/* ------------------------------------------------------------------ */
+
+static void amg_sleep_us(uint64_t us) {
+    lv2syscall1(AMG_SLEEP_SYSCALL, us);
+}
+
+static int amg_contains(const char *buf, int len, const char *needle) {
+    int n = (int)strlen(needle);
+    int i;
+
+    if (n <= 0 || len < n) return 0;
+    for (i = 0; i + n <= len; i++) {
+        if (memcmp(buf + i, needle, (size_t)n) == 0) return 1;
+    }
+    return 0;
+}
+
+static void amg_send_all(int fd, const void *data, int len) {
+    const char *p = (const char *)data;
+    int off = 0;
+
+    while (off < len) {
+        ssize_t sent = send(fd, p + off, (size_t)(len - off), 0);
+        if (sent <= 0) break;
+        off += (int)sent;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 响应构建                                                              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 现场构建 AMG 响应体：读盘 TOC -> discid/fuzzy 查询串 -> MusicBrainz
+ * -> 本项目逆向出的槽位映射。首测固定 coverRefId=0，不触发 XMB 的
+ * BIN 取图链路（参考项目确认 10/16/17/24 写入非图像容器会锁机）。
+ * 成功返回响应体长度（写入 amg_body），失败返回 -1。
+ */
+static int amg_build_live_response(void) {
+    CdromToc toc;
+    CDInfo   info;
+    AmgAlbum album;
+    char     discid[9];
+    char     query[1024];
+    int      body_len;
+
+    if (toc_read(&toc) != 0) {
+        debug_log(DEBUG_LEVEL_ERROR, "amg_server: toc_read failed");
+        return -1;
+    }
+
+    toc_discid_str(&toc, discid);
+    if (toc_format_query(&toc, query, sizeof query) < 0) {
+        debug_log(DEBUG_LEVEL_ERROR, "amg_server: toc_format_query failed");
+        return -1;
+    }
+
+    if (mb_query(discid, query, &info) != 0) {
+        debug_log(DEBUG_LEVEL_ERROR, "amg_server: MB query failed for %s", discid);
+        return -1;
+    }
+
+    cdinfo_to_amg_album(&info, &album, amg_tracks);
+    album.coverRefId = 0;
+
+    body_len = buildAmgResponse(&album, amg_scratch, (int)sizeof amg_scratch,
+                                amg_body, (int)sizeof amg_body);
+    if (body_len <= 0) {
+        debug_log(DEBUG_LEVEL_ERROR, "amg_server: AMG build failed (%s)",
+                  discid);
+        return -1;
+    }
+
+    debug_log(DEBUG_LEVEL_INFO, "amg_server: %s -> %s - %s (%d tracks, %d bytes)",
+              discid, info.artist, info.album, info.track_count, body_len);
+    return body_len;
+}
+
+static void amg_handle_client(int client) {
+    static const char empty_ok[] =
+        "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+    char request[AMG_REQUEST_MAX];
+    int  request_len = 0;
+    int  body_len;
+    int  header_len;
+    char header[AMG_HTTP_HEADER_MAX];
+    struct timeval timeout;
+
+    /* 固件发完 POST 后等应答、不关连接，因此读取只能靠超时结束，
+     * 而整个请求只有一个很小的回环段，500ms 足够。 */
+    timeout.tv_sec  = 0;
+    timeout.tv_usec = AMG_RECV_TIMEOUT_US;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+
+    while (request_len < AMG_REQUEST_MAX) {
+        ssize_t got = recv(client, request + request_len,
+                           (size_t)(AMG_REQUEST_MAX - request_len), 0);
+        if (got <= 0) break;
+        request_len += (int)got;
+    }
+
+    /* 只有 CD 查询拿到我们构造的专辑；其余 XMB 后台请求一律空 200，
+     * 这样应答专辑永远不会污染其他请求。 */
+    if (amg_contains(request, request_len, "sdkrequest")) {
+        body_len = amg_build_live_response();
+        if (body_len > 0) {
+            header_len = snprintf(header, sizeof header,
+                                  "HTTP/1.1 200 OK\r\n"
+                                  "Content-Type: application/octet-stream\r\n"
+                                  "Content-Length: %d\r\n"
+                                  "Connection: close\r\n\r\n",
+                                  body_len);
+            if (header_len > 0 && header_len < (int)sizeof header) {
+                amg_send_all(client, header, header_len);
+                amg_send_all(client, amg_body, body_len);
+            } else {
+                body_len = 0;
+            }
+        }
+        if (body_len <= 0) {
+            debug_log(DEBUG_LEVEL_INFO,
+                      "amg_server: sdkrequest (%d bytes) -> empty 200",
+                      request_len);
+            amg_send_all(client, empty_ok, (int)sizeof empty_ok - 1);
+        }
+    } else {
+        debug_log(DEBUG_LEVEL_VERBOSE,
+                  "amg_server: other request (%d bytes) -> empty 200",
+                  request_len);
+        amg_send_all(client, empty_ok, (int)sizeof empty_ok - 1);
+    }
+
+    shutdown(client, SHUT_RDWR);
+    close(client);
+}
+
+/* ------------------------------------------------------------------ */
+/* 监听                                                                */
+/* ------------------------------------------------------------------ */
+
+/* 只绑回环：固件经 127.0.0.1 过来，没有理由接受局域网连接。 */
+static int amg_open_listener(uint16_t port) {
+    int fd;
+    int reuse = 1;
+    struct sockaddr_in address;
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
+
+    memset(&address, 0, sizeof address);
+    address.sin_family      = AF_INET;
+    address.sin_port        = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (bind(fd, (struct sockaddr *)&address, sizeof address) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 4) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void amg_serve_thread(void *arg) {
+    int listen_fd = -1;
+    int patched = 0;
+
+    (void)arg;
+
+    /* 1) 等 x3_amgsdk 加载并打两处数据补丁 */
+    for (int retry = 0; retry < AMG_PATCH_TRIES; retry++) {
+        int port_rc = amg_patch_port(AMG_LISTEN_PORT);
+
+        if (port_rc == AMG_MODULE_NOT_LOADED) {
+            amg_sleep_us(AMG_RETRY_US);
+            continue;
+        }
+        patched = 1;
+        debug_log(DEBUG_LEVEL_INFO, "amg_server: port patch rc=%d, host rc=%d",
+                  port_rc, amg_patch_host());
+        break;
+    }
+    if (!patched) {
+        debug_log(DEBUG_LEVEL_ERROR,
+                  "amg_server: x3_amgsdk never loaded, AMG stays on port 80");
+    }
+
+    /* 2) 绑定回环监听 */
+    for (int retry = 0; retry < AMG_LISTEN_RETRIES; retry++) {
+        listen_fd = amg_open_listener(AMG_LISTEN_PORT);
+        if (listen_fd >= 0) break;
+        debug_log(DEBUG_LEVEL_ERROR, "amg_server: listen failed, retrying");
+        amg_sleep_us(AMG_RETRY_US);
+    }
+    if (listen_fd < 0) {
+        debug_log(DEBUG_LEVEL_ERROR, "amg_server: port %d unavailable, giving up",
+                  AMG_LISTEN_PORT);
+        return;
+    }
+    debug_log(DEBUG_LEVEL_INFO,
+              "amg_server: listening on 127.0.0.1:%d", AMG_LISTEN_PORT);
+
+    /* 3) 常驻 accept：同一时刻只处理一个连接（固件一次只发一个查询） */
+    for (;;) {
+        struct sockaddr_in remote;
+        socklen_t remote_len = sizeof remote;
+        int client = accept(listen_fd, (struct sockaddr *)&remote, &remote_len);
+
+        if (client < 0) {
+            amg_sleep_us(100 * 1000);
+            continue;
+        }
+        amg_handle_client(client);
+    }
+}
+
+int amg_server_start(void) {
+    sys_ppu_thread_t tid;
+
+    if (sysThreadCreate(&tid, amg_serve_thread, NULL,
+                        1500, 64 * 1024, 0, "cdinfo-amg") != 0) {
+        debug_log(DEBUG_LEVEL_ERROR, "amg_server: thread create failed");
+        return -1;
+    }
+    sysThreadDetach(tid);
+    return 0;
+}

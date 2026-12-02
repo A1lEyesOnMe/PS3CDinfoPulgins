@@ -101,6 +101,8 @@ INC_DIR     := include
 BUILD_DIR   := build
 
 SOURCES     := $(SRC_DIR)/main.c \
+               $(SRC_DIR)/amg_server.c \
+               $(SRC_DIR)/amg_patch.c \
                $(SRC_DIR)/hook_net.c \
                $(SRC_DIR)/toc_reader.c \
                $(SRC_DIR)/musicbrainz.c \
