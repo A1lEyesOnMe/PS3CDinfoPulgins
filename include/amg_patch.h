@@ -17,6 +17,7 @@
 #define AMG_MODULE_NOT_LOADED  (-1)  /* 模块还没加载，调用方应重试 */
 #define AMG_PORT_NOT_FOUND     (-2)  /* 模块已加载，但没有可识别的端口常量 */
 #define AMG_HOST_NOT_FOUND     (-3)  /* 模块已加载，但没有 AMG 主机名 */
+#define AMG_WRITE_FAILED       (-4)  /* 特征命中但写入未生效，调用方应重试 */
 
 /*
  * 把查询端口从 80 改到 port（按 "li r0,80" + "stw r0,32(rA)" 指令对匹配）。

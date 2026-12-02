@@ -177,6 +177,7 @@ int amg_patch_port(uint16_t port) {
     const volatile uint32_t *code;
     int sites = 0;
     int patched = 0;
+    int failed = 0;
 
     if (!segment_base) return AMG_MODULE_NOT_LOADED;
     if (segment_size < 12) return AMG_PORT_NOT_FOUND;
@@ -202,6 +203,7 @@ int amg_patch_port(uint16_t port) {
         if (hook_mem_write((void *)(uintptr_t)address, &wanted, sizeof wanted) < 0) {
             debug_log(DEBUG_LEVEL_ERROR,
                       "amg_patch: port write at 0x%x FAILED", (unsigned)address);
+            failed++;
             continue;
         }
         patched++;
@@ -215,6 +217,7 @@ int amg_patch_port(uint16_t port) {
                   (unsigned)segment_base, (unsigned)segment_size);
         return AMG_PORT_NOT_FOUND;
     }
+    if (failed > 0) return AMG_WRITE_FAILED;
     return patched;
 }
 
@@ -229,6 +232,7 @@ int amg_patch_host(void) {
     const char *segment;
     int found = 0;
     int patched = 0;
+    int failed = 0;
 
     if (!segment_base) return AMG_MODULE_NOT_LOADED;
     if (segment_size < sizeof AMG_REDIRECT_IP) return AMG_HOST_NOT_FOUND;
@@ -261,6 +265,7 @@ int amg_patch_host(void) {
                            sizeof AMG_REDIRECT_IP) < 0) {
             debug_log(DEBUG_LEVEL_ERROR,
                       "amg_patch: host write at 0x%x FAILED", (unsigned)address);
+            failed++;
             continue;
         }
         patched++;
@@ -274,5 +279,6 @@ int amg_patch_host(void) {
                   (unsigned)segment_base, (unsigned)segment_size);
         return AMG_HOST_NOT_FOUND;
     }
+    if (failed > 0) return AMG_WRITE_FAILED;
     return patched;
 }

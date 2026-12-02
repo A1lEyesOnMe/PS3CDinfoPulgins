@@ -213,26 +213,35 @@ static int amg_open_listener(uint16_t port) {
 
 static void amg_serve_thread(void *arg) {
     int listen_fd = -1;
-    int patched = 0;
+    int port_rc = AMG_MODULE_NOT_LOADED;
+    int host_rc = AMG_MODULE_NOT_LOADED;
 
     (void)arg;
 
-    /* 1) 等 x3_amgsdk 加载并打两处数据补丁 */
+    /*
+     * 1) 等 x3_amgsdk 加载并打两处数据补丁。
+     *    写原语依赖的 syscall8 处理链可能比本插件晚就绪（webMAN/HEN 侧），
+     *    因此 AMG_WRITE_FAILED 也要重试，而不是一次失败就放弃。
+     */
     for (int retry = 0; retry < AMG_PATCH_TRIES; retry++) {
-        int port_rc = amg_patch_port(AMG_LISTEN_PORT);
-
-        if (port_rc == AMG_MODULE_NOT_LOADED) {
+        port_rc = amg_patch_port(AMG_LISTEN_PORT);
+        if (port_rc == AMG_MODULE_NOT_LOADED || port_rc == AMG_WRITE_FAILED) {
             amg_sleep_us(AMG_RETRY_US);
             continue;
         }
-        patched = 1;
-        debug_log(DEBUG_LEVEL_INFO, "amg_server: port patch rc=%d, host rc=%d",
-                  port_rc, amg_patch_host());
+
+        host_rc = amg_patch_host();
+        if (host_rc == AMG_WRITE_FAILED) {
+            amg_sleep_us(AMG_RETRY_US);
+            continue;
+        }
         break;
     }
-    if (!patched) {
+    debug_log(DEBUG_LEVEL_INFO, "amg_server: port patch rc=%d, host rc=%d",
+              port_rc, host_rc);
+    if (port_rc < 0 || host_rc < 0) {
         debug_log(DEBUG_LEVEL_ERROR,
-                  "amg_server: x3_amgsdk never loaded, AMG stays on port 80");
+                  "amg_server: patch incomplete, lookup may stay on port 80");
     }
 
     /* 2) 绑定回环监听 */

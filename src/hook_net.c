@@ -105,6 +105,15 @@ extern uint32_t netGetHostByName_stub;
 #define LV2_SC_PROC_WRITE_MEM           201
 #define LV2_SC_PROC_READ_MEM            200
 
+/*
+ * LV2 debug 进程内存写（905/904）。参考实现 simple-cd-info 把它当首选：
+ * 部分 CFW 允许它直接写本进程的只读页；被拒时返回 0x80010003，再退到
+ * PS3MAPI。参数序与 201 相同：(pid, addr, size, buf)。
+ */
+#define LV2_SC_DBG_WRITE_MEM            905
+#define LV2_SC_DBG_READ_MEM             904
+
+
 /* 保留旧名，避免改动下方已有调用点 */
 #define PS3MAPI_OPCODE_SET_PROCESS_MEM PS3MAPI_OPCODE_SET_PROC_MEM
 #define PS3MAPI_OPCODE_GET_PROCESS_MEM PS3MAPI_OPCODE_GET_PROC_MEM
@@ -1584,6 +1593,21 @@ static s32 native_read_mem(void *address, void *buf, size_t size) {
     return_to_user_prog(s32);
 }
 
+/* debug 档：905/904，参数序同 201（pid, addr, size, buf） */
+static s32 dbg_write_mem(void *address, const void *data, size_t size) {
+    u64 pid = (u64)(u32)sysProcessGetPid();
+    lv2syscall4(LV2_SC_DBG_WRITE_MEM, pid,
+                (u64)(uintptr_t)address, (u64)size, (u64)(uintptr_t)data);
+    return_to_user_prog(s32);
+}
+
+static s32 dbg_read_mem(void *address, void *buf, size_t size) {
+    u64 pid = (u64)(u32)sysProcessGetPid();
+    lv2syscall4(LV2_SC_DBG_READ_MEM, pid,
+                (u64)(uintptr_t)address, (u64)size, (u64)(uintptr_t)buf);
+    return_to_user_prog(s32);
+}
+
 /*
  * 读回校验：两条读路径都试，任一命中即算写入成功。
  * （避免"写用 PS3MAPI 成功、但 200 不可用"这种组合被误判成失败。）
@@ -1604,6 +1628,11 @@ static int readback_matches(void *address, const void *data, size_t size) {
 
     memset(native_buf, 0, sizeof(native_buf));
     if (native_read_mem(address, native_buf, n) == 0 &&
+        memcmp(native_buf, data, n) == 0) {
+        return 0;
+    }
+    memset(native_buf, 0, sizeof(native_buf));
+    if (dbg_read_mem(address, native_buf, n) == 0 &&
         memcmp(native_buf, data, n) == 0) {
         return 0;
     }
@@ -1787,40 +1816,49 @@ static int write_primitive_self_test(void) {
 
 
 /*
- * 写内存：三档，逐档读回校验，谁成功用谁。
+ * 写内存：三档依次尝试，逐档读回校验，谁成功用谁。
  *
- *   1) PS3MAPI SET_PROC_MEM  —— core >= 0x0120 才试，否则整档跳过；
- *   2) 原生 syscall 201      —— 不依赖任何 payload，自进程由 LV2 放行；
- *   3) 都不成就返回 -1，调用方不得再动补丁。
+ *   1) LV2 debug 905      —— 部分 CFW 允许，被拒时返回 0x80010003；
+ *   2) PS3MAPI SET_PROC_MEM —— 不做 core 版本预检：webMAN/HEN 的 sc8
+ *      处理器可能比本插件晚就绪，核心版本探测会拿到 0，直接试写 + 读回
+ *      才是唯一可信判据（写失败只是一次无副作用的 syscall）；
+ *   3) 原生 syscall 201   —— 不依赖任何 payload，自进程由 LV2 放行。
  *
- * 探针阶段已经在插件自己的 .text 上证明过一轮，这里每次都再验一遍：
- * 目标页（vsh text，R X）与插件页的写限制可能不同，读回才是唯一可信判据。
+ * 三档全失败返回 -1，调用方不得再动补丁。
  */
 static int write_process_memory(void *address, const void *data, size_t size) {
+    s32 rc;
+
     if (!address || !data) return -1;
     if (size == 0) return 0;
 
-    if (write_tier != 2 && ps3mapi_available()) {
-        s32 rc = ps3mapi_write_mem(address, data, size);
-        if (readback_matches(address, data, size) == 0) {
-            write_tier = 1;
-            debug_log(DEBUG_LEVEL_VERBOSE, "wpm: OK via ps3mapi rc=0x%x", (u32)rc);
-            flush_instruction_cache(address, size);
-            return 0;
-        }
-        debug_log(DEBUG_LEVEL_ERROR, "wpm: ps3mapi ineffective rc=0x%x", (u32)rc);
+    rc = dbg_write_mem(address, data, size);
+    if (readback_matches(address, data, size) == 0) {
+        write_tier = 3;
+        debug_log(DEBUG_LEVEL_VERBOSE, "wpm: OK via debug905 rc=0x%x", (u32)rc);
+        flush_instruction_cache(address, size);
+        return 0;
     }
+    debug_log(DEBUG_LEVEL_VERBOSE, "wpm: debug905 ineffective rc=0x%x", (u32)rc);
 
-    {
-        s32 rc = native_write_mem(address, data, size);
-        if (readback_matches(address, data, size) == 0) {
-            write_tier = 2;
-            debug_log(DEBUG_LEVEL_VERBOSE, "wpm: OK via native201 rc=0x%x", (u32)rc);
-            flush_instruction_cache(address, size);
-            return 0;
-        }
-        debug_log(DEBUG_LEVEL_ERROR, "wpm: native201 ineffective rc=0x%x", (u32)rc);
+    rc = ps3mapi_write_mem(address, data, size);
+    if (readback_matches(address, data, size) == 0) {
+        write_tier = 1;
+        debug_log(DEBUG_LEVEL_VERBOSE, "wpm: OK via ps3mapi rc=0x%x", (u32)rc);
+        flush_instruction_cache(address, size);
+        return 0;
     }
+    debug_log(DEBUG_LEVEL_VERBOSE, "wpm: ps3mapi ineffective rc=0x%x", (u32)rc);
+
+    rc = native_write_mem(address, data, size);
+    if (readback_matches(address, data, size) == 0) {
+        write_tier = 2;
+        debug_log(DEBUG_LEVEL_VERBOSE, "wpm: OK via native201 rc=0x%x", (u32)rc);
+        flush_instruction_cache(address, size);
+        return 0;
+    }
+    debug_log(DEBUG_LEVEL_ERROR, "wpm: native201 ineffective rc=0x%x pid=0x%x",
+              (u32)rc, (u32)sysProcessGetPid());
 
     debug_trace("wpm: FAILED on all tiers");
     return -1;
