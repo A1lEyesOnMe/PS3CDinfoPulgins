@@ -40,16 +40,19 @@ typedef ssize_t (*send_func_t)(int sock, const void *buf, size_t len, int flags)
  * PPU 使用 ELFv1 函数描述符。普通 C 函数指针指向 OPD，而不是直接指向
  * 指令地址；sys_net 的导入桩则保存一个 32 位 OPD 地址。
  */
-typedef struct {
-    uint64_t entry;
-    uint64_t toc;
-    uint64_t environment;
-} FunctionDescriptor;
-
+/*
+ * PS3 是 ILP32 ELFv1：函数描述符就是 8 字节 {u32 entry, u32 toc}。
+ * 用 24 字节（三个 u64）会同时踩两个坑：
+ *  - 编译器通过描述符调用时从 +4 取 toc，读到的是 entry 的高 32 位（0）；
+ *  - 直接读 ->toc 时，读到的是下一个描述符。
+ * 两者都会让被调函数拿到错误的 r2/TOC，第一次访问全局就崩。
+ */
 typedef struct {
     uint32_t entry;
     uint32_t toc;
-} FunctionDescriptor32;
+} FunctionDescriptor;
+
+typedef FunctionDescriptor FunctionDescriptor32;
 
 /* sys_net 导入桩符号：PSL1GHT 用 *_stub 后缀，PS3DK 用裸名。
  * 这里用宏统一，构建时按工具链选择。 */
@@ -163,56 +166,6 @@ extern uint32_t send_resume[];
 static uint32_t recv_resume_target __attribute__((used));
 static uint32_t send_resume_target __attribute__((used));
 
-/*
- * OPD 跳板（静态，必须常驻）。
- *
- * 描述符 entry 在整个插件生命周期内都会被调用，所以它只能指向 .text 里的
- * 静态代码；绝不能指向 hook_net_init 的局部数组——函数一返回，栈帧就会被
- * plugin_log/debug_log 的缓冲覆盖，而线程栈通常不可执行。
- *
- * 每份桩 24 字节：先把 r2 切到本插件的 TOC（OPD[1] 保留的仍是 vsh 的 TOC），
- * 再从 .bss 取目标入口跳过去。target/toc 由装 hook 的代码用普通 store 写入，
- * 不需要任何写内存 syscall。
- */
-static uint32_t opd_recv_target __attribute__((used));
-static uint32_t opd_recv_toc    __attribute__((used));
-static uint32_t opd_send_target __attribute__((used));
-static uint32_t opd_send_toc    __attribute__((used));
-static uint32_t opd_ghbn_target __attribute__((used));
-static uint32_t opd_ghbn_toc    __attribute__((used));
-
-__asm__(
-    ".pushsection .text,\"ax\",@progbits\n"
-    ".balign 16\n"
-    "opd_jump_recv:\n\t"
-    "lis 2,opd_recv_toc@ha\n\t"
-    "lwz 2,opd_recv_toc@l(2)\n\t"
-    "lis 12,opd_recv_target@ha\n\t"
-    "lwz 12,opd_recv_target@l(12)\n\t"
-    "mtctr 12\n\t"
-    "bctr\n\t"
-    ".balign 16\n"
-    "opd_jump_send:\n\t"
-    "lis 2,opd_send_toc@ha\n\t"
-    "lwz 2,opd_send_toc@l(2)\n\t"
-    "lis 12,opd_send_target@ha\n\t"
-    "lwz 12,opd_send_target@l(12)\n\t"
-    "mtctr 12\n\t"
-    "bctr\n\t"
-    ".balign 16\n"
-    "opd_jump_ghbn:\n\t"
-    "lis 2,opd_ghbn_toc@ha\n\t"
-    "lwz 2,opd_ghbn_toc@l(2)\n\t"
-    "lis 12,opd_ghbn_target@ha\n\t"
-    "lwz 12,opd_ghbn_target@l(12)\n\t"
-    "mtctr 12\n\t"
-    "bctr\n\t"
-    ".popsection\n"
-);
-extern uint32_t opd_jump_recv[];
-extern uint32_t opd_jump_send[];
-extern uint32_t opd_jump_ghbn[];
-
 /* 4.91 上 recv / send 共用的 6 条序言，逐字比对用 */
 static const uint32_t net_expected_prologue[6] = {
     0xF821FF61u,  /* stdu  r1,-160(r1) */
@@ -253,14 +206,14 @@ static int      dns_hook_active = 0;   /* DNS hook 是可选增强，失败不�
  */
 static uint32_t *recv_opd = NULL;
 static uint32_t *send_opd = NULL;
-static uint32_t recv_opd_entry_saved = 0;
-static uint32_t send_opd_entry_saved = 0;
+static uint32_t recv_opd_saved[2] = {0, 0};
+static uint32_t send_opd_saved[2] = {0, 0};
 static int      recv_hook_via_opd = 0;
 static int      send_hook_via_opd = 0;
 
 /* ghbn 同样支持 OPD，但保留原有的"运行时搬序言到插件 .text"回退路径 */
 static uint32_t *ghbn_opd = NULL;
-static uint32_t ghbn_opd_entry_saved = 0;
+static uint32_t ghbn_opd_saved[2] = {0, 0};
 static int      ghbn_hook_via_opd = 0;
 
 /* 当前disc ID（从CDDB请求中提取） */
@@ -1835,26 +1788,26 @@ fail:
 }
 
 /*
- * 打 OPD 补丁：只改描述符的第 0 个字（entry），第 1 个字（toc）原样保留。
+ * 打 OPD 补丁：一次性写完整的 8 字节描述符 {entry, toc}。
  *
- * 为什么比 .text 补丁安全：
- *   - 目标在 RW 数据段，不存在"页只读"问题（0x00717bd0 那种失败的根因）；
- *   - 4 字节对齐 store 本身原子，不存在"半条跳转"的中间态，无需写入顺序技巧；
- *   - 代码页没动过，不需要 icache；恢复就是把原 entry 写回。
- *
- * 写入仍走 write_process_memory：它内部逐档读回校验，失败时已经把目标
- * 数据留在原状的需求由调用方负责——这里在失败路径上主动写回原值。
+ * 不能只改 entry：调用方按 ELFv1 约定从 OPD[1] 取 r2（TOC），
+ * 所以 OPD[1] 必须一起指向本插件的 TOC，被调函数才能拿到正确的 r2。
+ * 8 字节对齐的整字写入是原子的，调用方不会读到 entry/toc 不匹配的中间态。
+ * 恢复就是把原来的 8 字节整体写回。
  */
-static int patch_opd_entry(uint32_t *opd, uint32_t new_entry, uint32_t *saved) {
-    uint32_t cur;
+static int patch_opd_descriptor(uint32_t *opd, uint32_t entry, uint32_t toc,
+                                uint32_t saved[2]) {
+    uint32_t desc[2];
 
     if (!opd) return -1;
-    cur = *opd;                       /* 同进程直读，描述符一定可读 */
-    if (saved) *saved = cur;
-    if (cur == new_entry) return 0;
+    saved[0] = opd[0];                /* 同进程直读，描述符一定可读 */
+    saved[1] = opd[1];
+    if (saved[0] == entry && saved[1] == toc) return 0;
 
-    if (write_process_memory(opd, &new_entry, sizeof(new_entry)) < 0) {
-        (void)write_process_memory(opd, &cur, sizeof(cur));
+    desc[0] = entry;
+    desc[1] = toc;
+    if (write_process_memory(opd, desc, sizeof(desc)) < 0) {
+        (void)write_process_memory(opd, saved, sizeof(desc));
         return -1;
     }
     __asm__ __volatile__("sync" : : : "memory");
@@ -1988,11 +1941,11 @@ int hook_net_init(void) {
     send_hook_via_opd = 0;
     recv_opd = NULL;
     send_opd = NULL;
-    recv_opd_entry_saved = 0;
-    send_opd_entry_saved = 0;
+    recv_opd_saved[0] = recv_opd_saved[1] = 0;
+    send_opd_saved[0] = send_opd_saved[1] = 0;
     ghbn_hook_via_opd = 0;
     ghbn_opd = NULL;
-    ghbn_opd_entry_saved = 0;
+    ghbn_opd_saved[0] = ghbn_opd_saved[1] = 0;
 
     debug_trace("hook: enter");
 
@@ -2170,30 +2123,26 @@ int hook_net_init(void) {
         recv_resume_target = 0;
         recv_hook_via_opd = 0;
     } else {
+        /* 回退用的运行时代码（仅 .text 方案需要；OPD 方案不用跳板） */
         ppc_load_toc_and_jump(recv_hook_jump,
                               (void *)(uintptr_t)hooked_recv_descriptor->entry,
                               hooked_recv_descriptor->toc);
 
         /*
-         * 方案 A（首选）：OPD 劫持。
-         * 先把"调用原函数"的描述符指向真实入口（代码页没动，直接跳），
-         * 再改 OPD entry —— 顺序不能反，否则另一线程可能在描述符还是
-         * resume/空的时候进 hooked_recv。
+         * 方案 A（首选）：直接把 OPD 描述符改成 {hooked_recv, 插件 TOC}。
+         * 调用方按 ELFv1 从 OPD[1] 取 r2，因此 entry 和 toc 必须一起更新；
+         * 只改 entry 会让 hooked_recv 用 vsh 的 TOC 访问插件全局，必崩。
          */
-        recv_trampoline_descriptor.entry = (uint64_t)(uintptr_t)original_recv_entry;
-        recv_trampoline_descriptor.toc = recv_toc;
-        recv_trampoline_descriptor.environment = 0;
+        recv_trampoline_descriptor.entry = (uint32_t)(uintptr_t)original_recv_entry;
+        recv_trampoline_descriptor.toc = (uint32_t)recv_toc;
         recv_resume_target = 0;
         __asm__ __volatile__("sync" : : : "memory");
 
-        /* 静态 OPD 桩的数据：目标入口与插件 TOC。必须在改 OPD 之前写好。 */
-        opd_recv_target = (uint32_t)(uintptr_t)hooked_recv_descriptor->entry;
-        opd_recv_toc    = (uint32_t)hooked_recv_descriptor->toc;
-        __asm__ __volatile__("sync" : : : "memory");
-
         if (!hook_text_only &&
-            patch_opd_entry(recv_opd, (uint32_t)(uintptr_t)opd_jump_recv,
-                            &recv_opd_entry_saved) == 0) {
+            patch_opd_descriptor(recv_opd,
+                                 hooked_recv_descriptor->entry,
+                                 hooked_recv_descriptor->toc,
+                                 recv_opd_saved) == 0) {
             recv_hook_via_opd = 1;
             debug_trace("hook: recv via OPD (vsh .text untouched)");
         } else {
@@ -2207,7 +2156,7 @@ int hook_net_init(void) {
             debug_trace("hook: OPD write failed, fallback to .text prologue");
             recv_resume_target = (uint32_t)(uintptr_t)original_recv_entry +
                                  (uint32_t)sizeof(recv_original_instructions);
-            recv_trampoline_descriptor.entry = (uint64_t)(uintptr_t)recv_resume;
+            recv_trampoline_descriptor.entry = (uint32_t)(uintptr_t)recv_resume;
             recv_trampoline_descriptor.toc = recv_toc;
             __asm__ __volatile__("sync" : : : "memory");
             if (patch_entry_code(original_recv_entry, recv_hook_jump,
@@ -2230,19 +2179,16 @@ int hook_net_init(void) {
                           hooked_send_descriptor->toc);
 
     /* 与 recv 同样的策略：先 OPD，失败再回退 .text */
-    send_trampoline_descriptor.entry = (uint64_t)(uintptr_t)original_send_entry;
-    send_trampoline_descriptor.toc = send_toc;
-    send_trampoline_descriptor.environment = 0;
+    send_trampoline_descriptor.entry = (uint32_t)(uintptr_t)original_send_entry;
+    send_trampoline_descriptor.toc = (uint32_t)send_toc;
     send_resume_target = 0;
     __asm__ __volatile__("sync" : : : "memory");
 
-    opd_send_target = (uint32_t)(uintptr_t)hooked_send_descriptor->entry;
-    opd_send_toc    = (uint32_t)(uintptr_t)hooked_send_descriptor->toc;
-    __asm__ __volatile__("sync" : : : "memory");
-
     if (!hook_text_only &&
-        patch_opd_entry(send_opd, (uint32_t)(uintptr_t)opd_jump_send,
-                        &send_opd_entry_saved) == 0) {
+        patch_opd_descriptor(send_opd,
+                             hooked_send_descriptor->entry,
+                             hooked_send_descriptor->toc,
+                             send_opd_saved) == 0) {
         send_hook_via_opd = 1;
         debug_trace("hook: send via OPD (vsh .text untouched)");
     } else {
@@ -2251,8 +2197,8 @@ int hook_net_init(void) {
             debug_trace("hook: OPD send write failed, fallback to .text");
             send_resume_target = (uint32_t)(uintptr_t)original_send_entry +
                                  (uint32_t)sizeof(send_original_instructions);
-            send_trampoline_descriptor.entry = (uint64_t)(uintptr_t)send_resume;
-            send_trampoline_descriptor.toc = send_toc;
+            send_trampoline_descriptor.entry = (uint32_t)(uintptr_t)send_resume;
+            send_trampoline_descriptor.toc = (uint32_t)send_toc;
             __asm__ __volatile__("sync" : : : "memory");
             send_text_ok = (patch_entry_code(original_send_entry, send_hook_jump,
                                              send_original_instructions) == 0);
@@ -2262,7 +2208,8 @@ int hook_net_init(void) {
              * trampoline 状态一并还原，不要留下半装状态 */
             if (original_recv_entry) {
                 if (recv_hook_via_opd) {
-                    (void)patch_opd_entry(recv_opd, recv_opd_entry_saved, NULL);
+                    (void)write_process_memory(recv_opd, recv_opd_saved,
+                                               sizeof(recv_opd_saved));
                     recv_hook_via_opd = 0;
                 } else {
                     (void)patch_entry_code(original_recv_entry,
@@ -2296,8 +2243,8 @@ int hook_net_init(void) {
 
         if (resolve_net_export(netGetHostByName_stub,
                                &original_ghbn_entry, &ghbn_toc) == 0 &&
-            (hooked_ghbn_descriptor->entry >> 32) == 0 &&
-            (hooked_ghbn_descriptor->toc >> 32) == 0 &&
+            hooked_ghbn_descriptor->entry &&
+            hooked_ghbn_descriptor->toc &&
             ((uintptr_t)original_ghbn_entry & 3) == 0) {
             ghbn_opd = (uint32_t *)NET_GHBN_OPD_ADDR;
 
@@ -2307,20 +2254,18 @@ int hook_net_init(void) {
 
             /* 同 recv/send：描述符先指向真实入口，再改 OPD */
             ghbn_trampoline_descriptor.entry =
-                (uint64_t)(uintptr_t)original_ghbn_entry;
-            ghbn_trampoline_descriptor.toc = ghbn_toc;
-            ghbn_trampoline_descriptor.environment = 0;
+                (uint32_t)(uintptr_t)original_ghbn_entry;
+            ghbn_trampoline_descriptor.toc = (uint32_t)ghbn_toc;
+            
             __asm__ __volatile__("sync" : : : "memory");
 
-            /* 静态 OPD 桩的数据：目标入口与插件 TOC */
-            opd_ghbn_target = (uint32_t)(uintptr_t)hooked_ghbn_descriptor->entry;
-            opd_ghbn_toc    = (uint32_t)hooked_ghbn_descriptor->toc;
-            __asm__ __volatile__("sync" : : : "memory");
 
             if (!hook_text_only && ghbn_opd &&
                 ghbn_opd[0] == (uint32_t)(uintptr_t)original_ghbn_entry &&
-                patch_opd_entry(ghbn_opd, (uint32_t)(uintptr_t)opd_jump_ghbn,
-                                &ghbn_opd_entry_saved) == 0) {
+                patch_opd_descriptor(ghbn_opd,
+                                     hooked_ghbn_descriptor->entry,
+                                     hooked_ghbn_descriptor->toc,
+                                     ghbn_opd_saved) == 0) {
                 ghbn_hook_via_opd = 1;
                 ghbn_ok = 1;
                 debug_trace("hook: ghbn via OPD (vsh .text untouched)");
@@ -2342,8 +2287,8 @@ int hook_net_init(void) {
                                          sizeof(ghbn_trampoline_code)) == 0) {
                     ghbn_trampoline_ptr = ghbn_trampoline_area;
                     ghbn_trampoline_descriptor.entry =
-                        (uint64_t)(uintptr_t)ghbn_trampoline_ptr;
-                    ghbn_trampoline_descriptor.toc = ghbn_toc;
+                        (uint32_t)(uintptr_t)ghbn_trampoline_ptr;
+                    ghbn_trampoline_descriptor.toc = (uint32_t)ghbn_toc;
                     __asm__ __volatile__("sync" : : : "memory");
                     if (patch_entry_code(original_ghbn_entry, ghbn_hook_jump,
                                          ghbn_original_instructions) == 0) {
@@ -2413,7 +2358,7 @@ void hook_net_cleanup(void) {
     /* 2. 恢复 gethostbyname（按实际装法：OPD 写回原 entry，或写回原指令） */
     if (original_ghbn_entry) {
         if (ghbn_hook_via_opd) {
-            (void)patch_opd_entry(ghbn_opd, ghbn_opd_entry_saved, NULL);
+            (void)write_process_memory(ghbn_opd, ghbn_opd_saved, sizeof(ghbn_opd_saved));
         } else {
             (void)patch_entry_code(original_ghbn_entry,
                                    ghbn_original_instructions, NULL);
@@ -2422,17 +2367,17 @@ void hook_net_cleanup(void) {
         original_ghbn_entry = NULL;
     }
     ghbn_opd = NULL;
-    ghbn_opd_entry_saved = 0;
+    ghbn_opd_saved[0] = ghbn_opd_saved[1] = 0;
     dns_hook_active = 0;
     ghbn_trampoline_ptr = NULL;
     ghbn_trampoline_descriptor.entry = 0;
     ghbn_trampoline_descriptor.toc = 0;
-    ghbn_trampoline_descriptor.environment = 0;
+    
 
     /* 3. 恢复 send */
     if (original_send_entry) {
         if (send_hook_via_opd) {
-            (void)patch_opd_entry(send_opd, send_opd_entry_saved, NULL);
+            (void)write_process_memory(send_opd, send_opd_saved, sizeof(send_opd_saved));
         } else {
             (void)patch_entry_code(original_send_entry, send_original_instructions, NULL);
         }
@@ -2443,7 +2388,7 @@ void hook_net_cleanup(void) {
     /* 4. 恢复 recv */
     if (original_recv_entry) {
         if (recv_hook_via_opd) {
-            (void)patch_opd_entry(recv_opd, recv_opd_entry_saved, NULL);
+            (void)write_process_memory(recv_opd, recv_opd_saved, sizeof(recv_opd_saved));
         } else {
             (void)patch_entry_code(original_recv_entry, recv_original_instructions, NULL);
         }
@@ -2452,8 +2397,8 @@ void hook_net_cleanup(void) {
     }
     recv_opd = NULL;
     send_opd = NULL;
-    recv_opd_entry_saved = 0;
-    send_opd_entry_saved = 0;
+    recv_opd_saved[0] = recv_opd_saved[1] = 0;
+    send_opd_saved[0] = send_opd_saved[1] = 0;
     recv_trampoline_descriptor.entry = 0;
     recv_trampoline_descriptor.toc = 0;
     send_trampoline_descriptor.entry = 0;
