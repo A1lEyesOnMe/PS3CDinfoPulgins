@@ -115,6 +115,9 @@ static void plugin_worker(uint64_t arg) {
     plugin_log("PROBE L3: hook_net_init skipped");
     probe_log("PROBE L3: hook_net_init skipped\n");
 #endif
+#if PS3_PROBE_LEVEL >= 3
+    probe_log("PROBE: hook_net_init returned\n");
+#endif
     debug_log(DEBUG_LEVEL_INFO, "Network hook stage done");
 
     plugin_log("Plugin started successfully");
