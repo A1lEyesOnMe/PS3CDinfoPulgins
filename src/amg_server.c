@@ -39,6 +39,9 @@
 #define AMG_PATCH_FLAG        "/dev_hdd0/tmp/cdinfo_patch"
 /* 测试用开关：存在时监听 0.0.0.0（局域网），否则只监听回环 */
 #define AMG_LAN_FLAG          "/dev_hdd0/tmp/cdinfo_lan"
+/* 二分开关：跳过写原语自检 / 跳过监听 */
+#define AMG_NOSELFTEST_FLAG   "/dev_hdd0/tmp/cdinfo_noselftest"
+#define AMG_NOLISTEN_FLAG     "/dev_hdd0/tmp/cdinfo_nolisten"
 
 /* 休眠用裸 syscall 141（与 musicbrainz.c 的 mb_sleep_us 一致），
  * 避免依赖 <sys/timer.h> 在 VSH 裸线程下的实现。 */
@@ -154,6 +157,8 @@ static void amg_handle_client(int client) {
 
     /* 只有 CD 查询拿到我们构造的专辑；其余 XMB 后台请求一律空 200，
      * 这样应答专辑永远不会污染其他请求。 */
+    debug_log(DEBUG_LEVEL_INFO, "amg_server: connection, %d bytes", request_len);
+
     if (amg_contains(request, request_len, "sdkrequest")) {
         body_len = amg_build_live_response();
         if (body_len > 0) {
@@ -244,11 +249,18 @@ static void amg_serve_thread(void *arg) {
      */
     amg_sleep_us(AMG_XMB_SETTLE_US);
 
-    /* 2) 写原语自检：只在插件自己的 .text canary 上验证，失败就绝不碰 vsh */
-    can_write = amg_mem_selftest();
-    if (!can_write) {
-        debug_log(DEBUG_LEVEL_ERROR,
-                  "amg_server: write primitive unavailable, vsh untouched");
+    /* 2) 写原语自检：只在插件自己的 .text canary 上验证，失败就绝不碰 vsh。
+     *    cdinfo_noselftest 用于二分：完全跳过任何 syscall 写。 */
+    if (!amg_flag_exists(AMG_NOSELFTEST_FLAG)) {
+        can_write = amg_mem_selftest();
+        if (!can_write) {
+            debug_log(DEBUG_LEVEL_ERROR,
+                      "amg_server: write primitive unavailable, vsh untouched");
+        }
+    } else {
+        can_write = 0;
+        debug_log(DEBUG_LEVEL_INFO, "amg_server: self-test skipped (%s)",
+                  AMG_NOSELFTEST_FLAG);
     }
 
     /*
@@ -257,7 +269,10 @@ static void amg_serve_thread(void *arg) {
      *    bind，它会拿到 connection refused——这份 2010 年代的 HTTP 客户端
      *    对"连接被拒"没有可靠处理（实测整机卡死，且日志里没有任何请求）。
      */
-    {
+    if (amg_flag_exists(AMG_NOLISTEN_FLAG)) {
+        debug_log(DEBUG_LEVEL_INFO, "amg_server: listener skipped (%s)",
+                  AMG_NOLISTEN_FLAG);
+    } else {
         int any = amg_flag_exists(AMG_LAN_FLAG);
 
         for (int retry = 0; retry < AMG_LISTEN_RETRIES; retry++) {
@@ -276,9 +291,12 @@ static void amg_serve_thread(void *arg) {
                   any ? "0.0.0.0" : "127.0.0.1", AMG_LISTEN_PORT);
     }
 
-    /* 4) 自检通过且显式开启补丁：先端口，再主机名；每步最多重试 2 次 */
+    /* 4) 自检通过、监听在跑、且显式开启补丁：先端口，再主机名 */
     if (!can_write) {
         /* 什么都不做：没有可靠写原语时，绝不能动 vsh */
+    } else if (listen_fd < 0) {
+        debug_log(DEBUG_LEVEL_ERROR,
+                  "amg_server: patch skipped, no listener to answer");
     } else if (!amg_flag_exists(AMG_PATCH_FLAG)) {
         debug_log(DEBUG_LEVEL_INFO,
                   "amg_server: patch disabled (create %s to enable)",
@@ -301,6 +319,11 @@ static void amg_serve_thread(void *arg) {
             debug_log(DEBUG_LEVEL_ERROR,
                       "amg_server: patch incomplete, lookup may stay on port 80");
         }
+    }
+
+    if (listen_fd < 0) {
+        /* 不监听时线程无事可做，直接退出（模块仍由 worker 常驻） */
+        return;
     }
 
     /* 5) 常驻 accept：同一时刻只处理一个连接（固件一次只发一个查询） */
