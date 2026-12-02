@@ -33,7 +33,6 @@
 #define AMG_RETRY_US          (2ULL * 1000 * 1000)
 #define AMG_LISTEN_RETRIES    30
 #define AMG_REQUEST_MAX       2048
-#define AMG_RECV_TIMEOUT_US   (500 * 1000)
 
 /* 打补丁的显式开关：不存在时只做写原语自检 + 起监听，绝不碰 vsh */
 #define AMG_PATCH_FLAG        "/dev_hdd0/tmp/cdinfo_patch"
@@ -71,14 +70,23 @@ static int amg_contains(const char *buf, int len, const char *needle) {
     return 0;
 }
 
+/* 客户端 socket 设为非阻塞，发送同样要轮询（EAGAIN 时小睡重试）。 */
 static void amg_send_all(int fd, const void *data, int len) {
     const char *p = (const char *)data;
     int off = 0;
+    int spins = 0;
 
-    while (off < len) {
+    while (off < len && spins < 200) {
         ssize_t sent = send(fd, p + off, (size_t)(len - off), 0);
-        if (sent <= 0) break;
-        off += (int)sent;
+
+        if (sent > 0) {
+            off += (int)sent;
+            spins = 0;
+            continue;
+        }
+        if (sent == 0) break;
+        amg_sleep_us(10 * 1000);
+        spins++;
     }
 }
 
@@ -140,26 +148,31 @@ static void amg_handle_client(int client) {
     int  body_len;
     int  header_len;
     char header[AMG_HTTP_HEADER_MAX];
+    int  nbio = 1;
+    int  idle;
+
     /*
-     * PS3 的 sys_net 期望 8 字节 timeval（两个 s32）。SDK 的 struct timeval
-     * 在 64 位 time_t 下是 16 字节，内核只读前 8 字节 → 0.5s 超时会被
-     * 解析成 0（= 永久阻塞）。实测表现就是端口 accept 得上但永远不回包。
+     * 不依赖 SO_RCVTIMEO：实测在这台机器的 vsh 里 500ms 超时会被解析成 0
+     * （永久阻塞），accept 得到的连接永远读不完。改用项目里已验证的
+     * SO_NBIO 轮询：每 10ms 试读一次，最多 1 秒，够收完一个回环请求。
      */
-    struct { s32 tv_sec; s32 tv_usec; } timeout;
+    if (setsockopt(client, SOL_SOCKET, SO_NBIO, &nbio, sizeof nbio) != 0) {
+        debug_log(DEBUG_LEVEL_ERROR, "amg_server: SO_NBIO failed");
+    }
 
-    /* 固件发完 POST 后等应答、不关连接，因此读取只能靠超时结束，
-     * 而整个请求只有一个很小的回环段，500ms 足够。 */
-    timeout.tv_sec  = 0;
-    timeout.tv_usec = AMG_RECV_TIMEOUT_US;
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
-
-    while (request_len < AMG_REQUEST_MAX) {
+    for (idle = 0; idle < 100 && request_len < AMG_REQUEST_MAX; idle++) {
         ssize_t got = recv(client, request + request_len,
                            (size_t)(AMG_REQUEST_MAX - request_len), 0);
-        if (got <= 0) break;
-        request_len += (int)got;
-        /* 请求行里已经能判定是 CD 查询时立刻停止读取，不依赖 recv 超时 */
-        if (amg_contains(request, request_len, "sdkrequest")) break;
+
+        if (got > 0) {
+            request_len += (int)got;
+            idle = 0;   /* 有数据就重新计时 */
+            /* 请求行里已经能判定是 CD 查询时立刻停止读取 */
+            if (amg_contains(request, request_len, "sdkrequest")) break;
+            continue;
+        }
+        if (got == 0) break;    /* 对端关闭 */
+        amg_sleep_us(10 * 1000);
     }
 
     /* 只有 CD 查询拿到我们构造的专辑；其余 XMB 后台请求一律空 200，
