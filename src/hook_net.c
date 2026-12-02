@@ -241,6 +241,10 @@ static uint32_t ghbn_original_instructions[6];
 static FunctionDescriptor ghbn_trampoline_descriptor;
 static int      dns_hook_active = 0;   /* DNS hook 是可选增强，失败不致命 */
 
+/* null-hook 诊断：存在 /dev_hdd0/tmp/cdinfo_null_hook 时，send hook 只调
+ * 原函数后立刻返回，用来隔离 trampoline 调用路径与 hook 本体。 */
+static int      null_hook_mode = 0;
+
 /*
  * OPD 劫持状态（recv / send 的首选方案）。
  *
@@ -935,6 +939,14 @@ static int load_disc_query_from_drive(char *discid_out, size_t discid_cap,
  * 拦截send，提取disc ID
  */
 static ssize_t hooked_send(int sock, const void *buf, size_t len, int flags) {
+    /*
+     * null-hook 诊断：只调原函数后立刻返回。不分配 1280 字节栈缓冲、
+     * 不做任何扫描，用来区分"trampoline 调原函数"与"hook 本体"。
+     */
+    if (null_hook_mode) {
+        return ((send_func_t)&send_trampoline_descriptor)(sock, buf, len, flags);
+    }
+
     char request[1280];
 
     /* 先调用原始send */
@@ -2116,6 +2128,13 @@ int hook_net_init(void) {
     hook_send_only = hook_send_only_requested();
     if (hook_send_only) {
         debug_trace("hook: SEND-ONLY mode, recv left untouched");
+    }
+    {
+        sysFSStat st;
+        null_hook_mode = (sysFsStat("/dev_hdd0/tmp/cdinfo_null_hook", &st) == 0);
+        if (null_hook_mode) {
+            debug_trace("hook: NULL-HOOK test mode (call original, return)");
+        }
     }
     hook_text_only = hook_text_only_requested();
     debug_trace(hook_text_only ? "hook: TEXT-ONLY forced (OPD skipped)"
