@@ -37,6 +37,8 @@
 
 /* 打补丁的显式开关：不存在时只做写原语自检 + 起监听，绝不碰 vsh */
 #define AMG_PATCH_FLAG        "/dev_hdd0/tmp/cdinfo_patch"
+/* 测试用开关：存在时监听 0.0.0.0（局域网），否则只监听回环 */
+#define AMG_LAN_FLAG          "/dev_hdd0/tmp/cdinfo_lan"
 
 /* 休眠用裸 syscall 141（与 musicbrainz.c 的 mb_sleep_us 一致），
  * 避免依赖 <sys/timer.h> 在 VSH 裸线程下的实现。 */
@@ -198,8 +200,11 @@ static int amg_flag_exists(const char *path) {
     return 1;
 }
 
-/* 只绑回环：固件经 127.0.0.1 过来，没有理由接受局域网连接。 */
-static int amg_open_listener(uint16_t port) {
+/*
+ * 只绑回环：固件经 127.0.0.1 过来，没有理由接受局域网连接。
+ * any=1 时绑 0.0.0.0，仅用于从 PC 直接验证应答链路（/dev_hdd0/tmp/cdinfo_lan）。
+ */
+static int amg_open_listener(uint16_t port, int any) {
     int fd;
     int reuse = 1;
     struct sockaddr_in address;
@@ -211,7 +216,7 @@ static int amg_open_listener(uint16_t port) {
     memset(&address, 0, sizeof address);
     address.sin_family      = AF_INET;
     address.sin_port        = htons(port);
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_addr.s_addr = htonl(any ? INADDR_ANY : INADDR_LOOPBACK);
 
     if (bind(fd, (struct sockaddr *)&address, sizeof address) < 0) {
         close(fd);
@@ -244,12 +249,41 @@ static void amg_serve_thread(void *arg) {
     if (!can_write) {
         debug_log(DEBUG_LEVEL_ERROR,
                   "amg_server: write primitive unavailable, vsh untouched");
+    }
+
+    /*
+     * 3) 先绑定监听，再打补丁。
+     *    顺序不能反：补丁一落地，固件随时可能发起查询；若此刻端口还没
+     *    bind，它会拿到 connection refused——这份 2010 年代的 HTTP 客户端
+     *    对"连接被拒"没有可靠处理（实测整机卡死，且日志里没有任何请求）。
+     */
+    {
+        int any = amg_flag_exists(AMG_LAN_FLAG);
+
+        for (int retry = 0; retry < AMG_LISTEN_RETRIES; retry++) {
+            listen_fd = amg_open_listener(AMG_LISTEN_PORT, any);
+            if (listen_fd >= 0) break;
+            debug_log(DEBUG_LEVEL_ERROR, "amg_server: listen failed, retrying");
+            amg_sleep_us(AMG_RETRY_US);
+        }
+        if (listen_fd < 0) {
+            debug_log(DEBUG_LEVEL_ERROR,
+                      "amg_server: port %d unavailable, giving up",
+                      AMG_LISTEN_PORT);
+            return;
+        }
+        debug_log(DEBUG_LEVEL_INFO, "amg_server: listening on %s:%d",
+                  any ? "0.0.0.0" : "127.0.0.1", AMG_LISTEN_PORT);
+    }
+
+    /* 4) 自检通过且显式开启补丁：先端口，再主机名；每步最多重试 2 次 */
+    if (!can_write) {
+        /* 什么都不做：没有可靠写原语时，绝不能动 vsh */
     } else if (!amg_flag_exists(AMG_PATCH_FLAG)) {
         debug_log(DEBUG_LEVEL_INFO,
                   "amg_server: patch disabled (create %s to enable)",
                   AMG_PATCH_FLAG);
     } else {
-        /* 3) 自检通过且显式开启：先端口，再主机名；每步最多重试 2 次 */
         for (int retry = 0; retry < AMG_PATCH_TRIES; retry++) {
             port_rc = amg_patch_port(AMG_LISTEN_PORT);
             if (port_rc == AMG_WRITE_FAILED || port_rc == AMG_MODULE_NOT_LOADED) {
@@ -268,21 +302,6 @@ static void amg_serve_thread(void *arg) {
                       "amg_server: patch incomplete, lookup may stay on port 80");
         }
     }
-
-    /* 4) 绑定回环监听（不写内存，始终执行，便于用 PC 直接验证应答链路） */
-    for (int retry = 0; retry < AMG_LISTEN_RETRIES; retry++) {
-        listen_fd = amg_open_listener(AMG_LISTEN_PORT);
-        if (listen_fd >= 0) break;
-        debug_log(DEBUG_LEVEL_ERROR, "amg_server: listen failed, retrying");
-        amg_sleep_us(AMG_RETRY_US);
-    }
-    if (listen_fd < 0) {
-        debug_log(DEBUG_LEVEL_ERROR, "amg_server: port %d unavailable, giving up",
-                  AMG_LISTEN_PORT);
-        return;
-    }
-    debug_log(DEBUG_LEVEL_INFO,
-              "amg_server: listening on 127.0.0.1:%d", AMG_LISTEN_PORT);
 
     /* 5) 常驻 accept：同一时刻只处理一个连接（固件一次只发一个查询） */
     for (;;) {
