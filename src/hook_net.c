@@ -166,6 +166,54 @@ extern uint32_t send_resume[];
 static uint32_t recv_resume_target __attribute__((used));
 static uint32_t send_resume_target __attribute__((used));
 
+/*
+ * 静态 OPD 跳板（链接期代码，不写代码页）。
+ *
+ * 运行时往 .text 写跳板再 icache 刷新只对写者线程有效，其他线程的 L1
+ * icache 可能仍看到旧指令，第一次 send/recv 就会跳进垃圾。这里改成静态
+ * 代码：只把 OPD[0]（4 字节，原子）指过来，OPD[1] 仍是 vsh 的 TOC。
+ * target/toc 放在 .bss，安装前做立即数自检，确认 prx-gen 已正确应用
+ * @ha/@l 重定位；不通过就拒绝安装。
+ */
+static uint32_t opd_recv_target __attribute__((used));
+static uint32_t opd_recv_toc    __attribute__((used));
+static uint32_t opd_send_target __attribute__((used));
+static uint32_t opd_send_toc    __attribute__((used));
+static uint32_t opd_ghbn_target __attribute__((used));
+static uint32_t opd_ghbn_toc    __attribute__((used));
+
+__asm__(
+    ".pushsection .text,\"ax\",@progbits\n"
+    ".balign 16\n"
+    "opd_jump_recv:\n\t"
+    "lis 2,opd_recv_toc@ha\n\t"
+    "lwz 2,opd_recv_toc@l(2)\n\t"
+    "lis 12,opd_recv_target@ha\n\t"
+    "lwz 12,opd_recv_target@l(12)\n\t"
+    "mtctr 12\n\t"
+    "bctr\n\t"
+    ".balign 16\n"
+    "opd_jump_send:\n\t"
+    "lis 2,opd_send_toc@ha\n\t"
+    "lwz 2,opd_send_toc@l(2)\n\t"
+    "lis 12,opd_send_target@ha\n\t"
+    "lwz 12,opd_send_target@l(12)\n\t"
+    "mtctr 12\n\t"
+    "bctr\n\t"
+    ".balign 16\n"
+    "opd_jump_ghbn:\n\t"
+    "lis 2,opd_ghbn_toc@ha\n\t"
+    "lwz 2,opd_ghbn_toc@l(2)\n\t"
+    "lis 12,opd_ghbn_target@ha\n\t"
+    "lwz 12,opd_ghbn_target@l(12)\n\t"
+    "mtctr 12\n\t"
+    "bctr\n\t"
+    ".popsection\n"
+);
+extern uint32_t opd_jump_recv[];
+extern uint32_t opd_jump_send[];
+extern uint32_t opd_jump_ghbn[];
+
 /* 4.91 上 recv / send 共用的 6 条序言，逐字比对用 */
 static const uint32_t net_expected_prologue[6] = {
     0xF821FF61u,  /* stdu  r1,-160(r1) */
@@ -1595,19 +1643,6 @@ __asm__(
 );
 extern uint32_t ghbn_trampoline_area[16];
 
-/* recv/send 的 OPD 跳板：运行时生成 6 条指令写进来，不依赖链接期重定位。 */
-__asm__(
-    ".pushsection .text,\"ax\",@progbits\n"
-    ".balign 16\n"
-    "recv_jump_area:\n"
-    ".space 32\n"
-    ".balign 16\n"
-    "send_jump_area:\n"
-    ".space 32\n"
-    ".popsection\n"
-);
-extern uint32_t recv_jump_area[8];
-extern uint32_t send_jump_area[8];
 
 static int write_primitive_self_test(void) {
     static const uint32_t pat_api[6] = {
@@ -1822,20 +1857,34 @@ static int patch_opd_entry(uint32_t *opd, uint32_t new_entry, uint32_t *saved) {
 }
 
 /*
- * 安装 OPD 跳板：
- *   1) 运行时生成 6 条 "lis/ori r2 + lis/ori r12 + mtctr + bctr" 写进插件自己的
- *      .text 区（绝对地址，不经过链接期重定位）；
- *   2) 再把 OPD[0] 原子指向该区，OPD[1] 保持 vsh 的 TOC。
- * 调用方按 ELFv1 先取 OPD[1] 的 r2（vsh TOC）跳进跳板，跳板再把 r2 切成插件
- * TOC 并跳到 hook 入口；hook 返回后调用方自行恢复 r2。
+ * 安装 OPD 跳板：写入 target/toc → 自检跳板立即数 → 原子改 OPD[0]。
  */
-static int install_opd_jump(uint32_t *opd, uint32_t *area,
-                            uint32_t entry, uint32_t toc, uint32_t *saved) {
-    uint32_t code[6];
+static int stub_immediates_ok(const uint32_t *stub,
+                              const uint32_t *toc_word,
+                              const uint32_t *target_word) {
+    uint32_t toc = (uint32_t)(uintptr_t)toc_word;
+    uint32_t tgt = (uint32_t)(uintptr_t)target_word;
 
-    ppc_load_toc_and_jump(code, (void *)(uintptr_t)entry, (uint64_t)toc);
-    if (write_process_memory(area, code, sizeof(code)) < 0) return -1;
-    return patch_opd_entry(opd, (uint32_t)(uintptr_t)area, saved);
+    return ((stub[0] & 0xFFFFu) == (((toc + 0x8000u) >> 16) & 0xFFFFu) &&
+            (stub[1] & 0xFFFFu) == (toc & 0xFFFFu) &&
+            (stub[2] & 0xFFFFu) == (((tgt + 0x8000u) >> 16) & 0xFFFFu) &&
+            (stub[3] & 0xFFFFu) == (tgt & 0xFFFFu) &&
+            stub[4] == 0x7D8903A6u && stub[5] == 0x4E800420u);
+}
+
+static int install_opd_stub(uint32_t *opd, uint32_t *stub,
+                            uint32_t target, uint32_t toc,
+                            uint32_t *target_word, uint32_t *toc_word,
+                            uint32_t *saved) {
+    *target_word = target;
+    *toc_word = toc;
+    __asm__ __volatile__("sync" : : : "memory");
+
+    if (!stub_immediates_ok(stub, toc_word, target_word)) {
+        debug_trace("hook: OPD stub relocation self-check FAILED");
+        return -1;
+    }
+    return patch_opd_entry(opd, (uint32_t)(uintptr_t)stub, saved);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2163,9 +2212,10 @@ int hook_net_init(void) {
         __asm__ __volatile__("sync" : : : "memory");
 
         if (!hook_text_only &&
-            install_opd_jump(recv_opd, recv_jump_area,
+            install_opd_stub(recv_opd, opd_jump_recv,
                              hooked_recv_descriptor->entry,
                              hooked_recv_descriptor->toc,
+                             &opd_recv_target, &opd_recv_toc,
                              &recv_opd_saved[0]) == 0) {
             recv_hook_via_opd = 1;
             debug_trace("hook: recv via OPD (vsh .text untouched)");
@@ -2209,9 +2259,10 @@ int hook_net_init(void) {
     __asm__ __volatile__("sync" : : : "memory");
 
     if (!hook_text_only &&
-        install_opd_jump(send_opd, send_jump_area,
+        install_opd_stub(send_opd, opd_jump_send,
                          hooked_send_descriptor->entry,
                          hooked_send_descriptor->toc,
+                         &opd_send_target, &opd_send_toc,
                          &send_opd_saved[0]) == 0) {
         send_hook_via_opd = 1;
         debug_trace("hook: send via OPD (vsh .text untouched)");
@@ -2297,9 +2348,10 @@ int hook_net_init(void) {
 
             if (!hook_text_only && ghbn_opd &&
                 ghbn_opd[0] == (uint32_t)(uintptr_t)original_ghbn_entry &&
-                install_opd_jump(ghbn_opd, ghbn_trampoline_area,
+                install_opd_stub(ghbn_opd, opd_jump_ghbn,
                                  hooked_ghbn_descriptor->entry,
                                  hooked_ghbn_descriptor->toc,
+                                 &opd_ghbn_target, &opd_ghbn_toc,
                                  &ghbn_opd_saved[0]) == 0) {
                 ghbn_hook_via_opd = 1;
                 ghbn_ok = 1;
