@@ -1595,6 +1595,20 @@ __asm__(
 );
 extern uint32_t ghbn_trampoline_area[16];
 
+/* recv/send 的 OPD 跳板：运行时生成 6 条指令写进来，不依赖链接期重定位。 */
+__asm__(
+    ".pushsection .text,\"ax\",@progbits\n"
+    ".balign 16\n"
+    "recv_jump_area:\n"
+    ".space 32\n"
+    ".balign 16\n"
+    "send_jump_area:\n"
+    ".space 32\n"
+    ".popsection\n"
+);
+extern uint32_t recv_jump_area[8];
+extern uint32_t send_jump_area[8];
+
 static int write_primitive_self_test(void) {
     static const uint32_t pat_api[6] = {
         0x11223344u, 0x55667788u, 0x99AABBCCu,
@@ -1788,30 +1802,40 @@ fail:
 }
 
 /*
- * 打 OPD 补丁：一次性写完整的 8 字节描述符 {entry, toc}。
- *
- * 不能只改 entry：调用方按 ELFv1 约定从 OPD[1] 取 r2（TOC），
- * 所以 OPD[1] 必须一起指向本插件的 TOC，被调函数才能拿到正确的 r2。
- * 8 字节对齐的整字写入是原子的，调用方不会读到 entry/toc 不匹配的中间态。
- * 恢复就是把原来的 8 字节整体写回。
+ * 打 OPD 入口补丁：只改描述符的第 0 个字（entry），第 1 个字（toc）保留 vsh 原值。
+ * 4 字节对齐写入是原子的，调用方不会读到 entry/toc 不匹配的中间态。
  */
-static int patch_opd_descriptor(uint32_t *opd, uint32_t entry, uint32_t toc,
-                                uint32_t saved[2]) {
-    uint32_t desc[2];
+static int patch_opd_entry(uint32_t *opd, uint32_t new_entry, uint32_t *saved) {
+    uint32_t cur;
 
     if (!opd) return -1;
-    saved[0] = opd[0];                /* 同进程直读，描述符一定可读 */
-    saved[1] = opd[1];
-    if (saved[0] == entry && saved[1] == toc) return 0;
+    cur = opd[0];                     /* 同进程直读，描述符一定可读 */
+    if (saved) *saved = cur;
+    if (cur == new_entry) return 0;
 
-    desc[0] = entry;
-    desc[1] = toc;
-    if (write_process_memory(opd, desc, sizeof(desc)) < 0) {
-        (void)write_process_memory(opd, saved, sizeof(desc));
+    if (write_process_memory(opd, &new_entry, sizeof(new_entry)) < 0) {
+        (void)write_process_memory(opd, &cur, sizeof(cur));
         return -1;
     }
     __asm__ __volatile__("sync" : : : "memory");
     return 0;
+}
+
+/*
+ * 安装 OPD 跳板：
+ *   1) 运行时生成 6 条 "lis/ori r2 + lis/ori r12 + mtctr + bctr" 写进插件自己的
+ *      .text 区（绝对地址，不经过链接期重定位）；
+ *   2) 再把 OPD[0] 原子指向该区，OPD[1] 保持 vsh 的 TOC。
+ * 调用方按 ELFv1 先取 OPD[1] 的 r2（vsh TOC）跳进跳板，跳板再把 r2 切成插件
+ * TOC 并跳到 hook 入口；hook 返回后调用方自行恢复 r2。
+ */
+static int install_opd_jump(uint32_t *opd, uint32_t *area,
+                            uint32_t entry, uint32_t toc, uint32_t *saved) {
+    uint32_t code[6];
+
+    ppc_load_toc_and_jump(code, (void *)(uintptr_t)entry, (uint64_t)toc);
+    if (write_process_memory(area, code, sizeof(code)) < 0) return -1;
+    return patch_opd_entry(opd, (uint32_t)(uintptr_t)area, saved);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2139,10 +2163,10 @@ int hook_net_init(void) {
         __asm__ __volatile__("sync" : : : "memory");
 
         if (!hook_text_only &&
-            patch_opd_descriptor(recv_opd,
-                                 hooked_recv_descriptor->entry,
-                                 hooked_recv_descriptor->toc,
-                                 recv_opd_saved) == 0) {
+            install_opd_jump(recv_opd, recv_jump_area,
+                             hooked_recv_descriptor->entry,
+                             hooked_recv_descriptor->toc,
+                             &recv_opd_saved[0]) == 0) {
             recv_hook_via_opd = 1;
             debug_trace("hook: recv via OPD (vsh .text untouched)");
         } else {
@@ -2185,10 +2209,10 @@ int hook_net_init(void) {
     __asm__ __volatile__("sync" : : : "memory");
 
     if (!hook_text_only &&
-        patch_opd_descriptor(send_opd,
-                             hooked_send_descriptor->entry,
-                             hooked_send_descriptor->toc,
-                             send_opd_saved) == 0) {
+        install_opd_jump(send_opd, send_jump_area,
+                         hooked_send_descriptor->entry,
+                         hooked_send_descriptor->toc,
+                         &send_opd_saved[0]) == 0) {
         send_hook_via_opd = 1;
         debug_trace("hook: send via OPD (vsh .text untouched)");
     } else {
@@ -2241,6 +2265,17 @@ int hook_net_init(void) {
 
         dns_redirect_hostent_init();
 
+        /* 诊断开关：只验证 send/recv 时跳过 ghbn hook，便于隔离崩溃源。
+         * ghbn 块是 hook_net_init 的最后一段，这里直接 return 0 即可。 */
+        {
+            sysFSStat st;
+            if (sysFsStat("/dev_hdd0/tmp/cdinfo_no_ghbn", &st) == 0) {
+                debug_trace("hook: ghbn skipped by switch");
+                debug_log(DEBUG_LEVEL_INFO, "DNS hook skipped by switch");
+                return 0;
+            }
+        }
+
         if (resolve_net_export(netGetHostByName_stub,
                                &original_ghbn_entry, &ghbn_toc) == 0 &&
             hooked_ghbn_descriptor->entry &&
@@ -2262,10 +2297,10 @@ int hook_net_init(void) {
 
             if (!hook_text_only && ghbn_opd &&
                 ghbn_opd[0] == (uint32_t)(uintptr_t)original_ghbn_entry &&
-                patch_opd_descriptor(ghbn_opd,
-                                     hooked_ghbn_descriptor->entry,
-                                     hooked_ghbn_descriptor->toc,
-                                     ghbn_opd_saved) == 0) {
+                install_opd_jump(ghbn_opd, ghbn_trampoline_area,
+                                 hooked_ghbn_descriptor->entry,
+                                 hooked_ghbn_descriptor->toc,
+                                 &ghbn_opd_saved[0]) == 0) {
                 ghbn_hook_via_opd = 1;
                 ghbn_ok = 1;
                 debug_trace("hook: ghbn via OPD (vsh .text untouched)");
@@ -2358,7 +2393,7 @@ void hook_net_cleanup(void) {
     /* 2. 恢复 gethostbyname（按实际装法：OPD 写回原 entry，或写回原指令） */
     if (original_ghbn_entry) {
         if (ghbn_hook_via_opd) {
-            (void)write_process_memory(ghbn_opd, ghbn_opd_saved, sizeof(ghbn_opd_saved));
+            (void)patch_opd_entry(ghbn_opd, ghbn_opd_saved[0], NULL);
         } else {
             (void)patch_entry_code(original_ghbn_entry,
                                    ghbn_original_instructions, NULL);
@@ -2377,7 +2412,7 @@ void hook_net_cleanup(void) {
     /* 3. 恢复 send */
     if (original_send_entry) {
         if (send_hook_via_opd) {
-            (void)write_process_memory(send_opd, send_opd_saved, sizeof(send_opd_saved));
+            (void)patch_opd_entry(send_opd, send_opd_saved[0], NULL);
         } else {
             (void)patch_entry_code(original_send_entry, send_original_instructions, NULL);
         }
@@ -2388,7 +2423,7 @@ void hook_net_cleanup(void) {
     /* 4. 恢复 recv */
     if (original_recv_entry) {
         if (recv_hook_via_opd) {
-            (void)write_process_memory(recv_opd, recv_opd_saved, sizeof(recv_opd_saved));
+            (void)patch_opd_entry(recv_opd, recv_opd_saved[0], NULL);
         } else {
             (void)patch_entry_code(original_recv_entry, recv_original_instructions, NULL);
         }
