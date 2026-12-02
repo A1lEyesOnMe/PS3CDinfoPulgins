@@ -1589,8 +1589,22 @@ __asm__(
 );
 extern uint32_t write_probe_canary[8];
 
+/*
+ * 第二块探针：普通可写数据（.bss）。
+ *
+ * OPD 劫持的目标是 vsh 的 RW 数据段（描述符），与插件 .text 的 RX 权限
+ * 不同：某些 payload 会允许写 RW、静默丢弃 RX 的写入。只用 .text 探针
+ * 会把"OPD 完全可用"误判成"没有任何写原语"。非 static 是为了不让编译器
+ * 把读回当成常量折叠成 0。
+ */
+uint32_t write_probe_canary_rw[8] __attribute__((used));
+
 /* 验证通过的档位：0=未知 1=PS3MAPI 2=native201 */
 static int write_tier = 0;
+
+/* .text（RX）探针是否可写。OPD 劫持只需要写 vsh 的 RW 段；
+ * 只有回退到序言补丁时才需要写 vsh 的 RX 代码页。 */
+static int text_write_ok = 0;
 
 /* ghbn 跳板：同样放在自己的 .text（原先是 PROC_PAGE_ALLOCATE 分配的页）。 */
 __asm__(
@@ -1612,45 +1626,72 @@ static int write_primitive_self_test(void) {
         0x5678EF01u, 0x0F1E2D3Cu, 0xA5A5A5A5u
     };
     uint32_t back[6];
-    int api_ok = 0, native_ok = 0;
+    int api_text_ok = 0, api_rw_ok = 0;
+    int native_text_ok = 0, native_rw_ok = 0;
 
-    /* A 档：PS3MAPI。探针区初始内容是 0（.space 在 progbits 段里就是零），
-     * 与下面的 pattern 必然不同，所以"恰好相等"不可能发生。
-     * 校验一律用直接读：探针区可读，且读到的就是执行线程会看到的字节。 */
+    /* A 档：PS3MAPI。RX（.text）与 RW（.bss）各验一次：
+     * OPD 劫持只需要写 vsh 的 RW 段，.text 回退才需要 RX。
+     * 探针区初值为 0，与 pattern 必然不同，不会假阳性。 */
     if (ps3mapi_available()) {
-        s32 rc = ps3mapi_write_mem(write_probe_canary, pat_api,
-                                   sizeof(pat_api));
+        s32 rc_text = ps3mapi_write_mem(write_probe_canary, pat_api,
+                                        sizeof(pat_api));
         memset(back, 0, sizeof(back));
         memcpy(back, write_probe_canary, sizeof(back));
-        api_ok = (memcmp(back, pat_api, sizeof(pat_api)) == 0);
-        debug_log(DEBUG_LEVEL_INFO, "probe A ps3mapi rc=0x%x readback=%s",
-                  (u32)rc, api_ok ? "OK" : "MISMATCH");
+        api_text_ok = (memcmp(back, pat_api, sizeof(pat_api)) == 0);
+
+        s32 rc_rw = ps3mapi_write_mem(write_probe_canary_rw, pat_api,
+                                      sizeof(pat_api));
+        memset(back, 0, sizeof(back));
+        memcpy(back, write_probe_canary_rw, sizeof(back));
+        api_rw_ok = (memcmp(back, pat_api, sizeof(pat_api)) == 0);
+
+        debug_log(DEBUG_LEVEL_INFO,
+                  "probe A ps3mapi text rc=0x%x %s, rw rc=0x%x %s",
+                  (u32)rc_text, api_text_ok ? "OK" : "MISMATCH",
+                  (u32)rc_rw, api_rw_ok ? "OK" : "MISMATCH");
     } else {
         debug_trace("probe A skipped: no PS3MAPI");
     }
 
-    /* B 档：原生 201 */
+    /* B 档：原生 201，同样 RX / RW 各验一次 */
     {
-        s32 rc = native_write_mem(write_probe_canary, pat_native,
-                                  sizeof(pat_native));
+        s32 rc_text = native_write_mem(write_probe_canary, pat_native,
+                                       sizeof(pat_native));
         memset(back, 0, sizeof(back));
         memcpy(back, write_probe_canary, sizeof(back));
-        native_ok = (memcmp(back, pat_native, sizeof(pat_native)) == 0);
-        debug_log(DEBUG_LEVEL_INFO, "probe B native201 rc=0x%x readback=%s",
-                  (u32)rc, native_ok ? "OK" : "MISMATCH");
+        native_text_ok = (memcmp(back, pat_native, sizeof(pat_native)) == 0);
+
+        s32 rc_rw = native_write_mem(write_probe_canary_rw, pat_native,
+                                     sizeof(pat_native));
+        memset(back, 0, sizeof(back));
+        memcpy(back, write_probe_canary_rw, sizeof(back));
+        native_rw_ok = (memcmp(back, pat_native, sizeof(pat_native)) == 0);
+
+        debug_log(DEBUG_LEVEL_INFO,
+                  "probe B native201 text rc=0x%x %s, rw rc=0x%x %s",
+                  (u32)rc_text, native_text_ok ? "OK" : "MISMATCH",
+                  (u32)rc_rw, native_rw_ok ? "OK" : "MISMATCH");
         debug_log(DEBUG_LEVEL_INFO, "probe B seen[0]=0x%x want=0x%x",
                   (u32)back[0], (u32)pat_native[0]);
     }
 
-    if (api_ok)         write_tier = 1;
-    else if (native_ok) write_tier = 2;
+    /* OPD 路线优先：以 RW 探针为准 */
+    if (api_rw_ok)          write_tier = 1;
+    else if (native_rw_ok)  write_tier = 2;
+
+    text_write_ok = (api_text_ok || native_text_ok);
+
+    /* RW 都写不进但 RX 可写：仍可走 .text 回退补丁 */
+    if (write_tier == 0 && text_write_ok)
+        write_tier = api_text_ok ? 1 : 2;
 
     if (write_tier == 0) {
         debug_trace("probe: NO working write primitive -- refuse to touch vsh");
         return -1;
     }
-    debug_log(DEBUG_LEVEL_INFO, "probe: write tier=%d (%s)", write_tier,
-              write_tier == 1 ? "ps3mapi" : "native201");
+    debug_log(DEBUG_LEVEL_INFO, "probe: write tier=%d (%s) text=%s",
+              write_tier, write_tier == 1 ? "ps3mapi" : "native201",
+              text_write_ok ? "yes" : "no");
     return 0;
 }
 
@@ -2099,8 +2140,8 @@ int hook_net_init(void) {
             recv_hook_via_opd = 1;
             debug_trace("hook: recv via OPD (vsh .text untouched)");
         } else {
-            /* 方案 B：回退 .text 序言补丁（需要序言逐字匹配） */
-            if (!prologue_ok) {
+            /* 方案 B：回退 .text 序言补丁（需要序言逐字匹配 + RX 可写） */
+            if (!prologue_ok || !text_write_ok) {
                 debug_trace("hook: OPD write failed and no text fallback");
                 original_recv_entry = NULL;
                 original_send_entry = NULL;
@@ -2149,7 +2190,7 @@ int hook_net_init(void) {
         debug_trace("hook: send via OPD (vsh .text untouched)");
     } else {
         int send_text_ok = 0;
-        if (prologue_ok) {
+        if (prologue_ok && text_write_ok) {
             debug_trace("hook: OPD send write failed, fallback to .text");
             send_resume_target = (uint32_t)(uintptr_t)original_send_entry +
                                  (uint32_t)sizeof(send_original_instructions);
@@ -2226,7 +2267,7 @@ int hook_net_init(void) {
                 ghbn_hook_via_opd = 1;
                 ghbn_ok = 1;
                 debug_trace("hook: ghbn via OPD (vsh .text untouched)");
-            } else if (ghbn_prologue_replayable(
+            } else if (text_write_ok && ghbn_prologue_replayable(
                            (const uint32_t *)original_ghbn_entry)) {
                 /*
                  * 回退：目标不是 syscall 包装、序言只能在运行时读，
