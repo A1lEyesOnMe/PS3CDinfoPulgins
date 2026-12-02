@@ -34,6 +34,12 @@ int amg_patch_port(uint16_t port);
 int amg_patch_host(void);
 
 /*
+ * 写原语自检：在插件自己的 .text canary 上写一次并读回校验，
+ * 不触碰 vsh 内存。返回 1 = 写原语可用，0 = 不可用。
+ */
+int amg_mem_selftest(void);
+
+/*
  * 诊断用：定位 x3_amgsdk 的段 0（代码 + rodata）。
  * 成功返回 0 并回填 base/filesz；未加载返回 -1。
  */

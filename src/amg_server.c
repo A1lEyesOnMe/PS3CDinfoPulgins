@@ -28,11 +28,15 @@
 /* ------------------------------------------------------------------ */
 
 #define AMG_LISTEN_PORT       8790   /* 与 amg_patch_port 写入的端口一致 */
-#define AMG_PATCH_TRIES       30     /* x3_amgsdk 在开机时加载，这里只兜慢启动 */
+#define AMG_XMB_SETTLE_US     (15ULL * 1000 * 1000)  /* 开机后先等 XMB 稳定 */
+#define AMG_PATCH_TRIES       2      /* 自检通过后仍失败时的重试次数（避免反复调 syscall） */
 #define AMG_RETRY_US          (2ULL * 1000 * 1000)
 #define AMG_LISTEN_RETRIES    30
 #define AMG_REQUEST_MAX       2048
 #define AMG_RECV_TIMEOUT_US   (500 * 1000)
+
+/* 打补丁的显式开关：不存在时只做写原语自检 + 起监听，绝不碰 vsh */
+#define AMG_PATCH_FLAG        "/dev_hdd0/tmp/cdinfo_patch"
 
 /* 休眠用裸 syscall 141（与 musicbrainz.c 的 mb_sleep_us 一致），
  * 避免依赖 <sys/timer.h> 在 VSH 裸线程下的实现。 */
@@ -185,6 +189,15 @@ static void amg_handle_client(int client) {
 /* 监听                                                                */
 /* ------------------------------------------------------------------ */
 
+/* 开关文件是否存在（0 字节即可）；不存在返回 0。 */
+static int amg_flag_exists(const char *path) {
+    s32 fd = -1;
+
+    if (sysFsOpen(path, SYS_O_RDONLY, &fd, 0, 0) != 0) return 0;
+    sysFsClose(fd);
+    return 1;
+}
+
 /* 只绑回环：固件经 127.0.0.1 过来，没有理由接受局域网连接。 */
 static int amg_open_listener(uint16_t port) {
     int fd;
@@ -215,36 +228,48 @@ static void amg_serve_thread(void *arg) {
     int listen_fd = -1;
     int port_rc = AMG_MODULE_NOT_LOADED;
     int host_rc = AMG_MODULE_NOT_LOADED;
+    int can_write;
 
     (void)arg;
 
     /*
-     * 1) 等 x3_amgsdk 加载并打两处数据补丁。
-     *    写原语依赖的 syscall8 处理链可能比本插件晚就绪（webMAN/HEN 侧），
-     *    因此 AMG_WRITE_FAILED 也要重试，而不是一次失败就放弃。
+     * 1) 等 XMB 启动稳定后再动任何内存。
+     *    真机教训：开机早期调用写入 syscall（尤其是无 PS3MAPI 时的
+     *    syscall8）会让整机卡死，所以先把时间窗拉开。
      */
-    for (int retry = 0; retry < AMG_PATCH_TRIES; retry++) {
-        port_rc = amg_patch_port(AMG_LISTEN_PORT);
-        if (port_rc == AMG_MODULE_NOT_LOADED || port_rc == AMG_WRITE_FAILED) {
-            amg_sleep_us(AMG_RETRY_US);
-            continue;
-        }
+    amg_sleep_us(AMG_XMB_SETTLE_US);
 
-        host_rc = amg_patch_host();
-        if (host_rc == AMG_WRITE_FAILED) {
-            amg_sleep_us(AMG_RETRY_US);
-            continue;
-        }
-        break;
-    }
-    debug_log(DEBUG_LEVEL_INFO, "amg_server: port patch rc=%d, host rc=%d",
-              port_rc, host_rc);
-    if (port_rc < 0 || host_rc < 0) {
+    /* 2) 写原语自检：只在插件自己的 .text canary 上验证，失败就绝不碰 vsh */
+    can_write = amg_mem_selftest();
+    if (!can_write) {
         debug_log(DEBUG_LEVEL_ERROR,
-                  "amg_server: patch incomplete, lookup may stay on port 80");
+                  "amg_server: write primitive unavailable, vsh untouched");
+    } else if (!amg_flag_exists(AMG_PATCH_FLAG)) {
+        debug_log(DEBUG_LEVEL_INFO,
+                  "amg_server: patch disabled (create %s to enable)",
+                  AMG_PATCH_FLAG);
+    } else {
+        /* 3) 自检通过且显式开启：先端口，再主机名；每步最多重试 2 次 */
+        for (int retry = 0; retry < AMG_PATCH_TRIES; retry++) {
+            port_rc = amg_patch_port(AMG_LISTEN_PORT);
+            if (port_rc == AMG_WRITE_FAILED || port_rc == AMG_MODULE_NOT_LOADED) {
+                amg_sleep_us(AMG_RETRY_US);
+                continue;
+            }
+            break;
+        }
+        if (port_rc >= 0) {
+            host_rc = amg_patch_host();
+        }
+        debug_log(DEBUG_LEVEL_INFO, "amg_server: port patch rc=%d, host rc=%d",
+                  port_rc, host_rc);
+        if (port_rc < 0 || host_rc < 0) {
+            debug_log(DEBUG_LEVEL_ERROR,
+                      "amg_server: patch incomplete, lookup may stay on port 80");
+        }
     }
 
-    /* 2) 绑定回环监听 */
+    /* 4) 绑定回环监听（不写内存，始终执行，便于用 PC 直接验证应答链路） */
     for (int retry = 0; retry < AMG_LISTEN_RETRIES; retry++) {
         listen_fd = amg_open_listener(AMG_LISTEN_PORT);
         if (listen_fd >= 0) break;
@@ -259,7 +284,7 @@ static void amg_serve_thread(void *arg) {
     debug_log(DEBUG_LEVEL_INFO,
               "amg_server: listening on 127.0.0.1:%d", AMG_LISTEN_PORT);
 
-    /* 3) 常驻 accept：同一时刻只处理一个连接（固件一次只发一个查询） */
+    /* 5) 常驻 accept：同一时刻只处理一个连接（固件一次只发一个查询） */
     for (;;) {
         struct sockaddr_in remote;
         socklen_t remote_len = sizeof remote;

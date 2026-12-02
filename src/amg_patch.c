@@ -159,6 +159,47 @@ int amg_patch_locate(uint32_t *base, uint32_t *size) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 写原语自检                                                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 探针区放在插件自己的 .text（RX），只被本模块引用。
+ * 先在自己页上证明"写 + 读回"可用，再决定是否碰 vsh——这是唯一安全的
+ * 顺序：一旦原语不可用，补丁一个字节都不会落盘。
+ */
+__asm__(
+    ".pushsection .text,\"ax\",@progbits\n"
+    ".balign 16\n"
+    "amg_selftest_canary:\n"
+    ".space 32\n"
+    ".popsection\n"
+);
+extern uint32_t amg_selftest_canary[8];
+
+/* 写源必须是可写内存（PS3MAPI 直接传 .rodata 指针会静默失败） */
+static uint32_t amg_selftest_src[8] __attribute__((used));
+
+int amg_mem_selftest(void) {
+    static const uint32_t pattern[4] = {
+        0xA5C3E1F0u, 0x0BADF00Du, 0x13572468u, 0xFACEFEEDu
+    };
+
+    for (int i = 0; i < 4; i++) amg_selftest_src[i] = pattern[i];
+    __asm__ __volatile__("sync" : : : "memory");
+
+    if (hook_mem_write(amg_selftest_canary, amg_selftest_src,
+                       sizeof pattern) != 0) {
+        debug_log(DEBUG_LEVEL_ERROR,
+                  "amg_patch: self-test FAILED (no working write primitive)");
+        return 0;
+    }
+
+    debug_log(DEBUG_LEVEL_INFO, "amg_patch: self-test OK (tier=%d)",
+              hook_mem_tier());
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
 /* 端口补丁                                                              */
 /* ------------------------------------------------------------------ */
 

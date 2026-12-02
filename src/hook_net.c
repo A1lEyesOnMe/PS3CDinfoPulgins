@@ -1841,14 +1841,21 @@ static int write_process_memory(void *address, const void *data, size_t size) {
     }
     debug_log(DEBUG_LEVEL_VERBOSE, "wpm: debug905 ineffective rc=0x%x", (u32)rc);
 
-    rc = ps3mapi_write_mem(address, data, size);
-    if (readback_matches(address, data, size) == 0) {
-        write_tier = 1;
-        debug_log(DEBUG_LEVEL_VERBOSE, "wpm: OK via ps3mapi rc=0x%x", (u32)rc);
-        flush_instruction_cache(address, size);
-        return 0;
+    /*
+     * PS3MAPI 只在 core 版本探测通过时尝试：实测本机 nonCobra webMAN 没有
+     * 0x7777 处理器，开机期反复调用会让整机卡死，因此未探测到就整档跳过。
+     */
+    if (ps3mapi_available()) {
+        rc = ps3mapi_write_mem(address, data, size);
+        if (readback_matches(address, data, size) == 0) {
+            write_tier = 1;
+            debug_log(DEBUG_LEVEL_VERBOSE, "wpm: OK via ps3mapi rc=0x%x", (u32)rc);
+            flush_instruction_cache(address, size);
+            return 0;
+        }
+        debug_log(DEBUG_LEVEL_VERBOSE, "wpm: ps3mapi ineffective rc=0x%x",
+                  (u32)rc);
     }
-    debug_log(DEBUG_LEVEL_VERBOSE, "wpm: ps3mapi ineffective rc=0x%x", (u32)rc);
 
     rc = native_write_mem(address, data, size);
     if (readback_matches(address, data, size) == 0) {
@@ -1870,6 +1877,11 @@ static int write_process_memory(void *address, const void *data, size_t size) {
  */
 int hook_mem_write(void *address, const void *data, size_t size) {
     return write_process_memory(address, data, size);
+}
+
+/* 当前生效的写入档位：0=未知 1=PS3MAPI 2=native201 3=debug905 */
+int hook_mem_tier(void) {
+    return write_tier;
 }
 
 /*
