@@ -1604,6 +1604,27 @@ extern uint32_t write_probe_canary[8];
  */
 uint32_t write_probe_canary_rw[8] __attribute__((used));
 
+/*
+ * PS3MAPI SET_PROC_MEM 的源缓冲区。
+ *
+ * 实测：直接传插件 .rodata/.bss 里的普通指针，syscall8 返回 0 但目标一个
+ * 字节都不变；同一地址从 PC 侧（webMAN 的 PS3MAPI 服务端）写却成功。
+ * 差别在源缓冲区——服务端用 sys_memory_allocate 分配的用户内存。这里照做：
+ * 启用 64KB 页的用户内存作为写源，避免内核 copy_from_user 静默失败。
+ */
+#define PROBE_ALLOC_SIZE 0x10000ULL
+#define PROBE_ALLOC_PAGE 0x0000000000000200ULL  /* SYS_MEMORY_PAGE_SIZE_64K */
+
+static s32 probe_mem_alloc(u64 size, u64 *addr_out) {
+    lv2syscall3(348, size, PROBE_ALLOC_PAGE, (u64)(uintptr_t)addr_out);
+    return_to_user_prog(s32);
+}
+
+static s32 probe_mem_free(u64 addr) {
+    lv2syscall1(349, addr);
+    return_to_user_prog(s32);
+}
+
 /* 验证通过的档位：0=未知 1=PS3MAPI 2=native201 */
 static int write_tier = 0;
 
@@ -1634,9 +1655,20 @@ static int write_primitive_self_test(void) {
     int api_text_ok = 0, api_rw_ok = 0;
     int native_text_ok = 0, native_rw_ok = 0;
 
-    debug_log(DEBUG_LEVEL_INFO, "probe: pid=0x%x rw_canary=0x%x",
+    /* 写源放在 sys_memory_allocate 的用户内存里（64KB 页） */
+    u64 src_mem = 0;
+    uint32_t *src = NULL;
+    s32 alloc_rc = probe_mem_alloc(PROBE_ALLOC_SIZE, &src_mem);
+    if (alloc_rc == 0 && src_mem) {
+        src = (uint32_t *)(uintptr_t)src_mem;
+        memcpy(src, pat_api, sizeof(pat_api));
+        __asm__ __volatile__("sync" : : : "memory");
+    }
+
+    debug_log(DEBUG_LEVEL_INFO, "probe: pid=0x%x rw_canary=0x%x src=0x%x alloc=0x%x",
               (u32)sysProcessGetPid(),
-              (u32)(uintptr_t)write_probe_canary_rw);
+              (u32)(uintptr_t)write_probe_canary_rw,
+              (u32)(uintptr_t)src, (u32)alloc_rc);
 
     /*
      * 先验 RW（.bss）：OPD 劫持实际写的就是 vsh 的 RW 段。
@@ -1645,7 +1677,8 @@ static int write_primitive_self_test(void) {
      */
     if (ps3mapi_available()) {
         debug_trace("probe A rw begin");
-        s32 rc_rw = ps3mapi_write_mem(write_probe_canary_rw, pat_api,
+        s32 rc_rw = ps3mapi_write_mem(write_probe_canary_rw,
+                                      src ? (const void *)src : (const void *)pat_api,
                                       sizeof(pat_api));
         memset(back, 0, sizeof(back));
         memcpy(back, write_probe_canary_rw, sizeof(back));
@@ -1656,7 +1689,8 @@ static int write_primitive_self_test(void) {
 
 #if PS3_PROBE_LEVEL != 5
         debug_trace("probe A text begin");
-        s32 rc_text = ps3mapi_write_mem(write_probe_canary, pat_api,
+        s32 rc_text = ps3mapi_write_mem(write_probe_canary,
+                                        src ? (const void *)src : (const void *)pat_api,
                                         sizeof(pat_api));
         memset(back, 0, sizeof(back));
         memcpy(back, write_probe_canary, sizeof(back));
@@ -1671,8 +1705,13 @@ static int write_primitive_self_test(void) {
 
     /* B 档：原生 201，同样先 RW */
     {
+        if (src) {
+            memcpy(src, pat_native, sizeof(pat_native));
+            __asm__ __volatile__("sync" : : : "memory");
+        }
         debug_trace("probe B rw begin");
-        s32 rc_rw = native_write_mem(write_probe_canary_rw, pat_native,
+        s32 rc_rw = native_write_mem(write_probe_canary_rw,
+                                     src ? (const void *)src : (const void *)pat_native,
                                      sizeof(pat_native));
         memset(back, 0, sizeof(back));
         memcpy(back, write_probe_canary_rw, sizeof(back));
@@ -1683,7 +1722,8 @@ static int write_primitive_self_test(void) {
 
 #if PS3_PROBE_LEVEL != 5
         debug_trace("probe B text begin");
-        s32 rc_text = native_write_mem(write_probe_canary, pat_native,
+        s32 rc_text = native_write_mem(write_probe_canary,
+                                       src ? (const void *)src : (const void *)pat_native,
                                        sizeof(pat_native));
         memset(back, 0, sizeof(back));
         memcpy(back, write_probe_canary, sizeof(back));
@@ -1695,6 +1735,8 @@ static int write_primitive_self_test(void) {
         debug_log(DEBUG_LEVEL_INFO, "probe B seen[0]=0x%x want=0x%x",
                   (u32)back[0], (u32)pat_native[0]);
     }
+
+    if (src_mem) probe_mem_free(src_mem);
 
     /* OPD 路线优先：以 RW 探针为准 */
     if (api_rw_ok)          write_tier = 1;
