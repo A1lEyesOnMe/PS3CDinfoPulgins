@@ -140,7 +140,12 @@ static void amg_handle_client(int client) {
     int  body_len;
     int  header_len;
     char header[AMG_HTTP_HEADER_MAX];
-    struct timeval timeout;
+    /*
+     * PS3 的 sys_net 期望 8 字节 timeval（两个 s32）。SDK 的 struct timeval
+     * 在 64 位 time_t 下是 16 字节，内核只读前 8 字节 → 0.5s 超时会被
+     * 解析成 0（= 永久阻塞）。实测表现就是端口 accept 得上但永远不回包。
+     */
+    struct { s32 tv_sec; s32 tv_usec; } timeout;
 
     /* 固件发完 POST 后等应答、不关连接，因此读取只能靠超时结束，
      * 而整个请求只有一个很小的回环段，500ms 足够。 */
@@ -153,6 +158,8 @@ static void amg_handle_client(int client) {
                            (size_t)(AMG_REQUEST_MAX - request_len), 0);
         if (got <= 0) break;
         request_len += (int)got;
+        /* 请求行里已经能判定是 CD 查询时立刻停止读取，不依赖 recv 超时 */
+        if (amg_contains(request, request_len, "sdkrequest")) break;
     }
 
     /* 只有 CD 查询拿到我们构造的专辑；其余 XMB 后台请求一律空 200，
