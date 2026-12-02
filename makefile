@@ -54,10 +54,13 @@ ifeq ($(USE_PS3DK),1)
   ifeq ($(ENABLE_SAFE_MODE),1)
     CFLAGS += -DPS3DK_SAFE_MODE
   endif
-  # 最小存在性探针：module_start 只写一行日志就退出，不起 worker/hook。
-  # 用于隔离"插件存在本身"是否会让 XMB 卡在开机动画。
+  # 最小存在性探针：1=仅 module_start 日志，2=仅 worker 线程。
+  # 用于二分"插件存在/worker/网络初始化"哪一步会让 XMB 卡在开机动画。
+  ifneq ($(ENABLE_PROBE_LEVEL),)
+    CFLAGS += -DPS3_PROBE_LEVEL=$(ENABLE_PROBE_LEVEL)
+  endif
   ifeq ($(ENABLE_PROBE_ONLY),1)
-    CFLAGS += -DPS3_PROBE_ONLY
+    CFLAGS += -DPS3_PROBE_LEVEL=1
   endif
 endif
 

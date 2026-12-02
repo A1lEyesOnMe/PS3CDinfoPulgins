@@ -25,6 +25,16 @@
 #include "amg_response.h"
 #include "debug.h"
 
+/*
+ * 探针级别（仅用于开机卡死二分，默认 0 = 完整插件）：
+ *   0 = 完整插件
+ *   1 = module_start 只写日志后退出
+ *   2 = 只起 worker 线程（不调 mb_cache_init、不装 hook）
+ */
+#ifndef PS3_PROBE_LEVEL
+#define PS3_PROBE_LEVEL 0
+#endif
+
 /* ------------------------------------------------------------------ */
 /* 模块入口声明                                                         */
 /* ------------------------------------------------------------------ */
@@ -40,7 +50,7 @@ s32 module_stop(size_t args, void *argp) __attribute__((alias("_ps3_cd_info_stop
 /* 启动日志（用 PS3DK 原生 sysLv2FsWrite，worker 线程有 TLS 可用）       */
 /* ------------------------------------------------------------------ */
 
-#ifndef PS3_PROBE_ONLY
+#if PS3_PROBE_LEVEL == 0
 static void plugin_log(const char *msg) {
     s32 fd;
     u64 written = 0;
@@ -94,32 +104,40 @@ static void plugin_worker(uint64_t arg) {
         sys_timer_usleep(1000000);
     }
 }
-#endif /* !PS3_PROBE_ONLY */
+#endif /* PS3_PROBE_LEVEL == 0 */
 
 /* ------------------------------------------------------------------ */
-/* 最小存在性探针（ENABLE_PROBE_ONLY）                                   */
+/* 最小存在性探针（PS3_PROBE_LEVEL 1/2）                                */
 /* ------------------------------------------------------------------ */
 
 /*
- * 只证明"插件被 Cobra 加载、module_start 能执行"，然后立刻返回 resident。
- * 不起 worker、不调 mb_cache_init、不装任何 hook——用来隔离"插件存在本身"
- * 是否会导致 XMB 卡在开机动画。
+ * 1 = 只在 module_start 写一行日志后退出（验证 PRX 加载本身）。
+ * 2 = 额外起一个 worker 线程，只写日志 + 常驻循环；不调 mb_cache_init、
+ *     不装 hook（验证 worker 线程本身）。
  *
  * 刻意不用栈缓冲、不用 stdio：Cobra 的 loader 线程是 4KB 栈且无 TLS。
  */
-#ifdef PS3_PROBE_ONLY
-static void probe_log_once(void) {
-    static const char msg[] =
-        "PROBE: ps3_cd_info module_start entered (log-only build)\n";
+#if PS3_PROBE_LEVEL >= 1
+static void probe_log(const char *msg) {
     s32 fd;
     u64 written = 0;
 
     if (sysLv2FsOpen("/dev_hdd0/tmp/cd_probe.log",
                      SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
                      &fd, 0666, NULL, 0) == 0) {
-        sysLv2FsWrite(fd, msg, sizeof(msg) - 1, &written);
+        sysLv2FsWrite(fd, msg, strlen(msg), &written);
         sysLv2FsFsync(fd);
         sysLv2FsClose(fd);
+    }
+}
+#endif
+
+#if PS3_PROBE_LEVEL == 2
+static void probe_worker(uint64_t arg) {
+    (void)arg;
+    probe_log("PROBE L2: worker entered (no net, no hook)\n");
+    for (;;) {
+        sys_timer_usleep(1000000);
     }
 }
 #endif
@@ -132,8 +150,20 @@ s32 _ps3_cd_info_start(size_t args, void *argp) {
     (void)args;
     (void)argp;
 
-#ifdef PS3_PROBE_ONLY
-    probe_log_once();
+#if PS3_PROBE_LEVEL == 1
+    probe_log("PROBE L1: module_start entered (log-only build)\n");
+    lv2syscall1(41, (u64)SYS_PRX_RESIDENT);
+    __builtin_unreachable();
+    return SYS_PRX_RESIDENT;
+#elif PS3_PROBE_LEVEL == 2
+    {
+        sys_ppu_thread_t tid;
+        int rc = sys_ppu_thread_create(&tid, probe_worker, 0, 2000, 0x4000,
+                                       SYS_PPU_THREAD_CREATE_JOINABLE,
+                                       "cd_probe_worker");
+        (void)rc;
+    }
+    probe_log("PROBE L2: module_start created worker\n");
     lv2syscall1(41, (u64)SYS_PRX_RESIDENT);
     __builtin_unreachable();
     return SYS_PRX_RESIDENT;
