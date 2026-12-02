@@ -186,28 +186,55 @@ __asm__(
     ".pushsection .text,\"ax\",@progbits\n"
     ".balign 16\n"
     "opd_jump_recv:\n\t"
+    "stdu 1,-48(1)\n\t"
+    "mflr 0\n\t"
+    "std 0,16(1)\n\t"
+    "std 2,24(1)\n\t"
     "lis 2,opd_recv_toc@ha\n\t"
     "lwz 2,opd_recv_toc@l(2)\n\t"
     "lis 12,opd_recv_target@ha\n\t"
     "lwz 12,opd_recv_target@l(12)\n\t"
     "mtctr 12\n\t"
-    "bctr\n\t"
+    "bctrl\n\t"
+    "ld 2,24(1)\n\t"
+    "ld 0,16(1)\n\t"
+    "mtlr 0\n\t"
+    "addi 1,1,48\n\t"
+    "blr\n\t"
     ".balign 16\n"
     "opd_jump_send:\n\t"
+    "stdu 1,-48(1)\n\t"
+    "mflr 0\n\t"
+    "std 0,16(1)\n\t"
+    "std 2,24(1)\n\t"
     "lis 2,opd_send_toc@ha\n\t"
     "lwz 2,opd_send_toc@l(2)\n\t"
     "lis 12,opd_send_target@ha\n\t"
     "lwz 12,opd_send_target@l(12)\n\t"
     "mtctr 12\n\t"
-    "bctr\n\t"
+    "bctrl\n\t"
+    "ld 2,24(1)\n\t"
+    "ld 0,16(1)\n\t"
+    "mtlr 0\n\t"
+    "addi 1,1,48\n\t"
+    "blr\n\t"
     ".balign 16\n"
     "opd_jump_ghbn:\n\t"
+    "stdu 1,-48(1)\n\t"
+    "mflr 0\n\t"
+    "std 0,16(1)\n\t"
+    "std 2,24(1)\n\t"
     "lis 2,opd_ghbn_toc@ha\n\t"
     "lwz 2,opd_ghbn_toc@l(2)\n\t"
     "lis 12,opd_ghbn_target@ha\n\t"
     "lwz 12,opd_ghbn_target@l(12)\n\t"
     "mtctr 12\n\t"
-    "bctr\n\t"
+    "bctrl\n\t"
+    "ld 2,24(1)\n\t"
+    "ld 0,16(1)\n\t"
+    "mtlr 0\n\t"
+    "addi 1,1,48\n\t"
+    "blr\n\t"
     ".popsection\n"
 );
 extern uint32_t opd_jump_recv[];
@@ -1877,11 +1904,14 @@ static int stub_immediates_ok(const uint32_t *stub,
     uint32_t toc = (uint32_t)(uintptr_t)toc_word;
     uint32_t tgt = (uint32_t)(uintptr_t)target_word;
 
-    return ((stub[0] & 0xFFFFu) == (((toc + 0x8000u) >> 16) & 0xFFFFu) &&
-            (stub[1] & 0xFFFFu) == (toc & 0xFFFFu) &&
-            (stub[2] & 0xFFFFu) == (((tgt + 0x8000u) >> 16) & 0xFFFFu) &&
-            (stub[3] & 0xFFFFu) == (tgt & 0xFFFFu) &&
-            stub[4] == 0x7D8903A6u && stub[5] == 0x4E800420u);
+    return ((stub[4] & 0xFFFFu) == (((toc + 0x8000u) >> 16) & 0xFFFFu) &&
+            (stub[5] & 0xFFFFu) == (toc & 0xFFFFu) &&
+            (stub[6] & 0xFFFFu) == (((tgt + 0x8000u) >> 16) & 0xFFFFu) &&
+            (stub[7] & 0xFFFFu) == (tgt & 0xFFFFu) &&
+            stub[8] == 0x7D8903A6u &&   /* mtctr r12 */
+            stub[9] == 0x4E800421u &&   /* bctrl */
+            stub[10] == 0xE8410018u &&  /* ld r2,24(r1) */
+            stub[14] == 0x4E800020u);   /* blr */
 }
 
 static int install_opd_stub(uint32_t *opd, uint32_t *stub,
@@ -2276,6 +2306,14 @@ int hook_net_init(void) {
     send_trampoline_descriptor.toc = (uint32_t)send_toc;
     send_resume_target = 0;
     __asm__ __volatile__("sync" : : : "memory");
+
+    /* 安全探针：用无效 fd 走一遍"经描述符调原函数"，期望返回 -1。
+     * 不建立连接、不发送数据；如果这里就崩，说明描述符/TOC 不对，先别装 hook。 */
+    {
+        char dummy = 0;
+        ssize_t trc = ((send_func_t)&send_trampoline_descriptor)(-1, &dummy, 1, 0);
+        debug_log(DEBUG_LEVEL_INFO, "probe: trampoline send rc=%d", (int)trc);
+    }
 
     if (!hook_text_only &&
         install_opd_stub(send_opd, opd_jump_send,
