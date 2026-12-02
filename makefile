@@ -38,7 +38,10 @@ STRIP       := $(PREFIX)/bin/ppu-strip
 #------------------------------------------------------------------------------
 # 编译选项
 #------------------------------------------------------------------------------
-CFLAGS  := -std=c99 -O2 -Wall -Wextra -fno-builtin -ffunction-sections -fdata-sections
+# -fno-asynchronous-unwind-tables: C 代码不需要 .eh_frame 异常展开表，
+#   省约 60KB（含其重定位段）；PS3 SPRX 不做 C++ 异常，零风险。
+CFLAGS  := -std=c99 -O2 -Wall -Wextra -fno-builtin -ffunction-sections -fdata-sections \
+           -fno-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables
 CFLAGS  += -I./include
 CFLAGS  += -I$(PREFIX)/include
 CFLAGS  += -I$(PORTLIBS)/include
@@ -46,8 +49,11 @@ ifeq ($(USE_PS3DK),1)
   CFLAGS  += -I$(SDKINC)
   # sys_net 导入桩符号在 PS3DK 用裸名（netRecv 而非 netRecv_stub）
   CFLAGS  += -DPS3DK_BUILD
-  # 首次真机验证：跳过网络 hook 打补丁，避免写坏 VSH 内存导致 XMB 崩溃
-  CFLAGS  += -DPS3DK_SAFE_MODE
+  # 安全模式（只解析地址、不写 VSH 内存）：默认关闭，插件才能正常工作。
+  # 需要排查 hook 导致的 XMB 崩溃时，用 make ENABLE_SAFE_MODE=1 打开。
+  ifeq ($(ENABLE_SAFE_MODE),1)
+    CFLAGS += -DPS3DK_SAFE_MODE
+  endif
 endif
 
 LDFLAGS := -L$(PREFIX)/lib
@@ -88,7 +94,7 @@ SOURCES     := $(SRC_DIR)/main.c \
                $(SRC_DIR)/musicbrainz.c \
                $(SRC_DIR)/formatter.c \
                $(SRC_DIR)/amg_response.c \
-               $(SRC_DIR)/debug.c
+               $(SRC_DIR)/debug.c \
 
 OBJECTS     := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 DEPENDS     := $(OBJECTS:.o=.d)
@@ -137,8 +143,13 @@ endif
 # 转换.elf -> .sprx
 ifeq ($(USE_PS3DK),1)
 $(TARGET_SPRX): $(TARGET_ELF)
-	@echo "  PRXGEN  $< -> module.prx"
-	@$(PRXGEN) build $< -o module.prx --name ps3_cd_info --version 0.13
+	# 调试符号约 800KB，对 prx-gen/fSELF 无用。在副本上 strip，
+	# 保留原始 $(TARGET_ELF) 供 CI 上传（带符号便于真机崩溃分析）。
+	@echo "  STRIP   module.elf (debug symbols only)"
+	@cp $< module.elf
+	@$(STRIP) --strip-debug module.elf
+	@echo "  PRXGEN  module.elf -> module.prx"
+	@$(PRXGEN) build module.elf -o module.prx --name ps3_cd_info --version 0.13
 	@echo "  CHECK   module.prx"
 	@$(PRXGEN) check module.prx
 	@echo "  SPRX    $@ (fSELF, attr=0x8000, Cobra-loadable)"
@@ -159,7 +170,7 @@ endif
 .PHONY: clean
 clean:
 	@echo "  CLEAN"
-	@rm -rf $(BUILD_DIR) $(TARGET_ELF) $(TARGET_SPRX)
+	@rm -rf $(BUILD_DIR) $(TARGET_ELF) $(TARGET_SPRX) module.elf module.prx
 
 .PHONY: distclean
 distclean: clean

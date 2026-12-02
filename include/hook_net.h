@@ -5,7 +5,10 @@
  * send 拦截 CDDB 查询与 AMG BIN 请求（提取 discid/TOC 并起预取线程），
  * recv 把原始响应替换为插件构造的 AMG 记录，DNS hook 把已停运的
  * dmr.allmusic.com 重定向到在线服务器以便取图请求能建立连接。
- * 依赖 PS3MAPI 的进程内存写能力（仅 CFW，HEN 未验证）。
+ * 写内存走三档兜底：PS3MAPI SET_PROC_MEM（core>=0x0120）→ 原生
+ * syscall 201/200（self 进程，不依赖 payload）；两档都不可用则拒装。
+ * 目标自检（sc 号 + 入口 6 条序言）不过同样拒装，不写一个字节。
+ * PS3HEN 未验证。
  *
  * 在 main.c 的 prx_start 里调用；成功返回 0，失败返回 -1。
  */

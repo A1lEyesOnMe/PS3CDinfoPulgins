@@ -61,7 +61,7 @@ typedef struct {
 } __attribute__((packed)) Lv2AtapiCommand;
 
 static s32 storage_open(uint64_t device_id, s32 *fd) {
-    lv2syscall2(SYSCALL_STORAGE_OPEN, device_id, (u64)fd);
+    lv2syscall2(SYSCALL_STORAGE_OPEN, device_id, (u64)(uintptr_t)fd);
     return_to_user_prog(s32);
 }
 
@@ -80,11 +80,11 @@ static s32 storage_send_atapi(s32 fd, Lv2AtapiCommand *command,
     lv2syscall7(SYSCALL_STORAGE_SEND_DEVICE_COMMAND,
                 (u64)(u32)fd,
                 LV2_STORAGE_ATAPI_COMMAND,
-                (u64)command,
+                (u64)(uintptr_t)command,
                 sizeof(*command),
-                (u64)buffer,
+                (u64)(uintptr_t)buffer,
                 transfer_size,
-                (u64)&tag);
+                (u64)(uintptr_t)&tag);
     return_to_user_prog(s32);
 }
 

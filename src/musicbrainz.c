@@ -98,11 +98,12 @@ static uint32_t lru_clock = 0;
 static int      http_initialized = 0;
 
 #ifndef HOST_TEST
+static int load_module(int id) __attribute__((unused));
 static int load_module(int id) {
     /* VSH 进程里 sys_net 已由系统/webMAN 初始化并加载；重复 sysModuleLoad
      * 会从裸线程阻塞。先查询，已加载就直接返回。 */
     s32 loaded = sysModuleIsLoaded((sysModuleId)id);
-    if (loaded == 1 || loaded == SYSMODULE_ERR_DUPLICATE) return 0;
+    if (loaded == 1 || loaded == (s32)SYSMODULE_ERR_DUPLICATE) return 0;
     s32 result = sysModuleLoad((sysModuleId)id);
     if (result == 0 || (u32)result == SYSMODULE_ERR_DUPLICATE) return 0;
     return -1;

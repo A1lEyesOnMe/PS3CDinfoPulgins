@@ -56,40 +56,174 @@ extern uint32_t gethostbyname_stub;
 #define netRecv_stub          recv_stub
 #define netSend_stub          send_stub
 #define netGetHostByName_stub gethostbyname_stub
+/* PS3DK：桩变量里存的是 OPD 地址（运行时由 loader 填入），取它的值当地址 */
+#define NET_RECV_OPD_ADDR     ((uintptr_t)netRecv_stub)
+#define NET_SEND_OPD_ADDR     ((uintptr_t)netSend_stub)
+#define NET_GHBN_OPD_ADDR     ((uintptr_t)netGetHostByName_stub)
 #else
 extern uint32_t netRecv_stub;
 extern uint32_t netSend_stub;
 extern uint32_t netGetHostByName_stub;
+/* PSL1GHT：符号本身就在 OPD 位置（{entry,toc,0}） */
+#define NET_RECV_OPD_ADDR     ((uintptr_t)&netRecv_stub)
+#define NET_SEND_OPD_ADDR     ((uintptr_t)&netSend_stub)
+#define NET_GHBN_OPD_ADDR     ((uintptr_t)&netGetHostByName_stub)
 #endif
 
-#define SYSCALL8_OPCODE_PS3MAPI        0x7777
-#define PS3MAPI_OPCODE_SET_PROCESS_MEM 0x0032
-#define PS3MAPI_OPCODE_GET_PROCESS_MEM 0x0031
+#define SYSCALL8_OPCODE_PS3MAPI         0x7777
+#define PS3MAPI_OPCODE_GET_PROC_MEM     0x0031
+#define PS3MAPI_OPCODE_SET_PROC_MEM     0x0032
+/* 页分配/释放：改用"插件自己的 .text 当跳板"后不再调用，留作备用路径 */
+#define PS3MAPI_OPCODE_PROC_PAGE_ALLOC  0x0033
+#define PS3MAPI_OPCODE_PROC_PAGE_FREE   0x0034
+#define PS3MAPI_OPCODE_GET_CORE_VERSION 0x0011
+#define PS3MAPI_OPCODE_SET_ACCESS_KEY   0x2000
+#define PS3MAPI_OPCODE_REQUEST_ACCESS   0x2001
+
+/*
+ * ps3mapi-lib 的能力判据（其 has_ps3mapi() 即 core >= 此值）。
+ * 这台机器的 syscall8(0x7777) 返回 0x00717bd0：高字节 0、不像 LV2 的
+ * 0x8001xxxx 错误码，说明 opcode 根本没被接管（Cobra 的 opcode 表见
+ * ida_work/sc8.h，里面没有 0x7777）。所以探测不到就整档跳过，不再白试。
+ */
+#define PS3MAPI_CORE_MINVERSION         0x0120
+
+/*
+ * 原生自进程内存读写（ps3mapi-lib 在无 payload 时用的兜底：
+ * sys_process_write_memory / sys_process_get_memory）。
+ * 插件跑在 vsh 进程里、目标就是自身，LV2 对自进程放行，且是内核侧拷贝，
+ * 不受用户页 PTE 的写保护限制——正好覆盖 vsh text 这类 R X 页。
+ */
+#define LV2_SC_PROC_WRITE_MEM           201
+#define LV2_SC_PROC_READ_MEM            200
+
+/* 保留旧名，避免改动下方已有调用点 */
+#define PS3MAPI_OPCODE_SET_PROCESS_MEM PS3MAPI_OPCODE_SET_PROC_MEM
+#define PS3MAPI_OPCODE_GET_PROCESS_MEM PS3MAPI_OPCODE_GET_PROC_MEM
 
 static void *original_recv_entry = NULL;
 static void *original_send_entry = NULL;
 static void *original_ghbn_entry = NULL;
 
 /*
- * Trampoline 必须位于可执行段；用汇编预留空间可以明确生成 AX 段，
- * 避免把普通可写数组错误地映射进不可执行数据页。
+ * 恢复入口（resume stub）。
+ *
+ * 这里不再"运行时把原指令写进代码页"——PRX 的 .text 落在 R E 段，PS3MAPI
+ * 的 SET_PROC_MEM 写它必然失败（4.91 实机日志的 MISMATCH 就是这个），
+ * 原设计只能靠 PROC_PAGE_ALLOCATE 兜底。改成把 6 条原始序言直接编译进
+ * 自己的 .text：代码是静态的、装载时可执行，运行时只需往 .data 里的
+ * target 字写一个地址。
+ *
+ * 6 条序言取自 4.91 vsh .text 0x1d674 / 0x1d77c（两者完全相同）：
+ *   stdu r1,-160(r1) / mflr r0 / std r27..r30
+ * 全部不引用 PC，所以搬到这里原地重放语义等价；r2 由调用方的函数描述符
+ * 负责设置（见调用点注释），这里只碰 r11/r12 两个易失寄存器，不碰 r0
+ * （r0 里是 LR，原函数要到 0x1d6a0 才把它存进栈帧）。
+ *
+ * 装 hook 时先按下面 EXPECTED_* 逐字比对入口的 6 个字，不一致就拒装，
+ * 因此固件一旦不是这份序言，不会跳到错位的字节上。
  */
 __asm__(
-    ".pushsection .text.trampoline,\"ax\",@progbits\n"
+    ".pushsection .text,\"ax\",@progbits\n"
     ".balign 16\n"
-    "recv_trampoline:\n"
-    ".space 64\n"
+    "recv_resume:\n\t"
+    "stdu 1,-160(1)\n\t"
+    "mflr 0\n\t"
+    "std 27,120(1)\n\t"
+    "std 28,128(1)\n\t"
+    "std 29,136(1)\n\t"
+    "std 30,144(1)\n\t"
+    "lis 11,recv_resume_target@ha\n\t"
+    "lwz 12,recv_resume_target@l(11)\n\t"
+    "mtctr 12\n\t"
+    "bctr\n\t"
     ".balign 16\n"
-    "send_trampoline:\n"
-    ".space 64\n"
-    ".balign 16\n"
-    "ghbn_trampoline:\n"
-    ".space 64\n"
+    "send_resume:\n\t"
+    "stdu 1,-160(1)\n\t"
+    "mflr 0\n\t"
+    "std 27,120(1)\n\t"
+    "std 28,128(1)\n\t"
+    "std 29,136(1)\n\t"
+    "std 30,144(1)\n\t"
+    "lis 11,send_resume_target@ha\n\t"
+    "lwz 12,send_resume_target@l(11)\n\t"
+    "mtctr 12\n\t"
+    "bctr\n\t"
     ".popsection\n"
 );
-extern uint32_t recv_trampoline[16];
-extern uint32_t send_trampoline[16];
-extern uint32_t ghbn_trampoline[16];
+extern uint32_t recv_resume[];
+extern uint32_t send_resume[];
+
+/* resume stub 的落点：入口 + 24（即第 7 条指令 0x1d68c） */
+static uint32_t recv_resume_target __attribute__((used));
+static uint32_t send_resume_target __attribute__((used));
+
+/*
+ * OPD 跳板（静态，必须常驻）。
+ *
+ * 描述符 entry 在整个插件生命周期内都会被调用，所以它只能指向 .text 里的
+ * 静态代码；绝不能指向 hook_net_init 的局部数组——函数一返回，栈帧就会被
+ * plugin_log/debug_log 的缓冲覆盖，而线程栈通常不可执行。
+ *
+ * 每份桩 24 字节：先把 r2 切到本插件的 TOC（OPD[1] 保留的仍是 vsh 的 TOC），
+ * 再从 .bss 取目标入口跳过去。target/toc 由装 hook 的代码用普通 store 写入，
+ * 不需要任何写内存 syscall。
+ */
+static uint32_t opd_recv_target __attribute__((used));
+static uint32_t opd_recv_toc    __attribute__((used));
+static uint32_t opd_send_target __attribute__((used));
+static uint32_t opd_send_toc    __attribute__((used));
+static uint32_t opd_ghbn_target __attribute__((used));
+static uint32_t opd_ghbn_toc    __attribute__((used));
+
+__asm__(
+    ".pushsection .text,\"ax\",@progbits\n"
+    ".balign 16\n"
+    "opd_jump_recv:\n\t"
+    "lis 2,opd_recv_toc@ha\n\t"
+    "lwz 2,opd_recv_toc@l(2)\n\t"
+    "lis 12,opd_recv_target@ha\n\t"
+    "lwz 12,opd_recv_target@l(12)\n\t"
+    "mtctr 12\n\t"
+    "bctr\n\t"
+    ".balign 16\n"
+    "opd_jump_send:\n\t"
+    "lis 2,opd_send_toc@ha\n\t"
+    "lwz 2,opd_send_toc@l(2)\n\t"
+    "lis 12,opd_send_target@ha\n\t"
+    "lwz 12,opd_send_target@l(12)\n\t"
+    "mtctr 12\n\t"
+    "bctr\n\t"
+    ".balign 16\n"
+    "opd_jump_ghbn:\n\t"
+    "lis 2,opd_ghbn_toc@ha\n\t"
+    "lwz 2,opd_ghbn_toc@l(2)\n\t"
+    "lis 12,opd_ghbn_target@ha\n\t"
+    "lwz 12,opd_ghbn_target@l(12)\n\t"
+    "mtctr 12\n\t"
+    "bctr\n\t"
+    ".popsection\n"
+);
+extern uint32_t opd_jump_recv[];
+extern uint32_t opd_jump_send[];
+extern uint32_t opd_jump_ghbn[];
+
+/* 4.91 上 recv / send 共用的 6 条序言，逐字比对用 */
+static const uint32_t net_expected_prologue[6] = {
+    0xF821FF61u,  /* stdu  r1,-160(r1) */
+    0x7C0802A6u,  /* mflr  r0          */
+    0xFB610078u,  /* std   r27,120(r1) */
+    0xFB810080u,  /* std   r28,128(r1) */
+    0xFBA10088u,  /* std   r29,136(r1) */
+    0xFBC10090u,  /* std   r30,144(r1) */
+};
+
+/*
+ * ghbn 的目标无法静态定位（不是 syscall 包装，prologue 只能在运行时读），
+ * 所以这一条不走静态 resume stub，而是运行时把 6 条原指令搬到插件自己
+ * .text 里的跳板区 ghbn_trampoline_area。指向 NULL 表示尚未安装。
+ */
+static uint32_t *ghbn_trampoline_ptr = NULL;
 
 static uint32_t recv_original_instructions[6];
 static FunctionDescriptor recv_trampoline_descriptor;
@@ -101,11 +235,55 @@ static uint32_t ghbn_original_instructions[6];
 static FunctionDescriptor ghbn_trampoline_descriptor;
 static int      dns_hook_active = 0;   /* DNS hook 是可选增强，失败不致命 */
 
+/*
+ * OPD 劫持状态（recv / send 的首选方案）。
+ *
+ * 4.91 的 netRecv/netSend 导出 OPD 落在 vsh 的 RW 数据段（PF_W|PF_R），
+ * entry 只是描述符里的第 0 个字；把它改指我们的跳板即可，vsh 的 .text
+ * 一个字节都不用动，也不需要 icache flush。调用方（x3_amgsdk、libhttp 等）
+ * 都经导入桩 -> 同一个 OPD 间址，改一次全局生效。
+ *
+ * 失败时回退 .text 序言补丁，行为与旧版一致；两套状态靠 *_hook_via_opd
+ * 区分，cleanup 必须按各自的方式还原。
+ */
+static uint32_t *recv_opd = NULL;
+static uint32_t *send_opd = NULL;
+static uint32_t recv_opd_entry_saved = 0;
+static uint32_t send_opd_entry_saved = 0;
+static int      recv_hook_via_opd = 0;
+static int      send_hook_via_opd = 0;
+
+/* ghbn 同样支持 OPD，但保留原有的"运行时搬序言到插件 .text"回退路径 */
+static uint32_t *ghbn_opd = NULL;
+static uint32_t ghbn_opd_entry_saved = 0;
+static int      ghbn_hook_via_opd = 0;
+
 /* 当前disc ID（从CDDB请求中提取） */
 static char     current_discid[9] = {0};
 static char     current_toc[1024] = {0};
 static uint8_t  discid_loaded = 0;
 static int      current_cddb_socket = -1;
+
+/*
+ * current_discid / current_toc 的保护。
+ *
+ * 写者：vsh 的 send 线程（hooked_send 里解析请求）和 recv 线程（投递后清空）。
+ * 读者：prefetch_spawn —— 它同时会被 worker 线程经 respawn 路径调用，
+ * 所以读写确实跨线程。两者都是多字节缓冲，裸 memcpy 会拿到撕裂内容，
+ * 结果是用半张盘的 discid 去查，注入一首完全无关的专辑。
+ * 临界区都很短（一次 1KB memcpy），自旋锁足够。
+ */
+static volatile int disc_lock = 0;
+
+static void disc_state_lock(void) {
+    while (__sync_lock_test_and_set(&disc_lock, 1)) {
+        while (disc_lock) { /* 自旋等待持锁者释放 */ }
+    }
+}
+
+static void disc_state_unlock(void) {
+    __sync_lock_release(&disc_lock);
+}
 
 /* ------------------------------------------------------------------ */
 /* 异步预取：MusicBrainz 查询移出 XMB 的 recv 路径                        */
@@ -125,6 +303,7 @@ static char          worker_discid[9]  = {0};
 static char          worker_toc[1024]  = {0};
 static volatile int  worker_running    = 0;   /* 单实例保护 */
 static volatile int  respawn_pending   = 0;   /* worker 结束后需要补查新碟 */
+static volatile int  worker_stop       = 0;   /* 卸载中：worker 尽快收手 */
 
 /* 预取结果（worker 是唯一写者，recv hook 是唯一读者，用 sync 屏障发布） */
 static char           prepared_buf[AMG_RECOMMENDED_BUF_SIZE];
@@ -132,6 +311,73 @@ static volatile int   prepared_len  = 0;    /* >0: 可注入的响应长度 */
 static volatile uint64_t prepared_seq = 0;  /* 结果所属的查询序号 */
 static volatile uint64_t query_seq    = 0;  /* 每次新查询递增 */
 static volatile int   prepared_state = 0;   /* 0=进行中 1=成功 2=失败 */
+
+/* ------------------------------------------------------------------ */
+/* CDDB 注入缓冲（1:1 投递）                                              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 调用点审计结论（vsh 4.91 —— 见 ida_work/find_net_calls.py）：
+ * 10 个 recv / 13 个 send 调用点里，有 4 个 flags 非 0：
+ *   0x290674 recv flags=0x40 (MSG_WAITALL)
+ *   0x582324 recv flags=0x82 (MSG_DONTWAIT|MSG_PEEK)，len=1
+ *   0x582764 send flags=0x80，len==0（MSG_DONTWAIT）
+ *   0x582964 recv flags=0x80，len==0（MSG_DONTWAIT）
+ * 其中 0x582324 是 select 前的"有没有数据、是不是 EOF"探针：它 peek 1 个
+ * 字节然后直接丢掉。这带来两个必须处理的约束：
+ *
+ *  1) MSG_PEEK 不消费内核数据，所以注入缓冲的读偏移在 peek 上不能前进，
+ *     否则注入响应的字节会被探针一个个吃掉（真机上就是丢首字节、
+ *     状态行被打成"TTP/1.0 ..."）。
+ *  2) 原始 recv 这一次消费了多少字节(ret)，就必须还回多少字节；
+ *     还多了少了都会让调用方的 CDDB 行数 / Content-Length 账目错位，
+ *     把原响应剩下的字节当成下一条响应的开头。所以缓冲不足时用 CRLF
+ *     补齐（CDDB 客户端跳过空行）。
+ */
+#ifndef MSG_PEEK
+#define MSG_PEEK 0x0002
+#endif
+
+static char cddb_resp_buf[AMG_RECOMMENDED_BUF_SIZE];
+static int  cddb_resp_len = 0;      /* 待投递字节数 */
+static int  cddb_resp_off = 0;      /* 已投递偏移 */
+static int  cddb_resp_sock = -1;    /* 持有者 */
+
+/*
+ * 从注入缓冲投递一片。orig_ret 是本次原始 recv 实际消费的字节数。
+ * peek 时只读不推进。 */
+static ssize_t cddb_serve(int sock, void *buf, size_t len, ssize_t orig_ret,
+                          int flags) {
+    int room = (int)len;
+    int avail = cddb_resp_len - cddb_resp_off;
+    int n, want, saved;
+
+    if (room <= 0) return 0;
+    if (avail <= 0) return 0;
+    n = (avail < room) ? avail : room;
+    want = n;
+    saved = cddb_resp_off;
+
+    /* 还回和消费等量的字节 */
+    if (orig_ret > 0 && want < (int)orig_ret) {
+        want = ((int)orig_ret < room) ? (int)orig_ret : room;
+    }
+
+    memcpy(buf, cddb_resp_buf + cddb_resp_off, (size_t)n);
+    for (int i = n; i < want; i++) ((char *)buf)[i] = (i & 1) ? '\n' : '\r';
+    cddb_resp_off += n;
+
+    if (flags & MSG_PEEK) {
+        cddb_resp_off = saved;          /* peek 不消费 */
+    } else if (cddb_resp_off >= cddb_resp_len) {
+        cddb_resp_len = 0;
+        cddb_resp_off = 0;
+        cddb_resp_sock = -1;
+    }
+    (void)sock;
+    return (ssize_t)want;
+}
+
 
 /* ------------------------------------------------------------------ */
 /* AMG BIN 请求状态机（封面链路）                                          */
@@ -146,8 +392,8 @@ static volatile int   prepared_state = 0;   /* 0=进行中 1=成功 2=失败 */
  *    HTTP 服务器，连接建立后由 recv hook 流式回放伪造响应。
  *  - 图像响应 = HTTP 头 + 'A' 分节 + 30 槽记录（槽位 0 = JPEG）。
  *
- * phase: ALBUM → 回专辑响应（含图像引用）→ IMAGE → 回图像响应（可持续
- * 多次，XMB 可能逐槽取图）→ 换碟时 CDDB/BIN 请求重置回 ALBUM。
+ * phase: ALBUM -> 回专辑响应（含图像引用）-> IMAGE -> 回图像响应（可持续
+ * 多次，XMB 可能逐槽取图）-> 换碟时 CDDB/BIN 请求重置回 ALBUM。
  */
 
 #define AMG_PHASE_IDLE  0
@@ -190,8 +436,8 @@ static volatile int   cover_len   = 0;
 static volatile int   cover_state = 0;   /* 0=未开始 1=就绪 2=失败/无 */
 
 /* 封面单槽缓存：mb_cache 已缓存元数据，这里只缓存 JPEG 本体。
- * key 为 worker_discid，value 就在 cover_buf 里。同一张盘重复插入时
- * 命中即跳过 3 跳网络下载；换碟时 discid 不同自然失效，无需显式清除。
+ * key 是 worker_discid，value 就在 cover_buf 里。同一张盘重复插入
+ * 命中即跳过 3 跳网络下载；换碟后 discid 不同自然失效，无需显式清除。
  * 只有下载成功才同步更新缓存与 cover_buf，失败不写缓存以便下次重试。 */
 static char cached_cover_discid[9] = {0};
 static int  cached_cover_len      = 0;
@@ -201,7 +447,7 @@ static AmgFdState *amg_fd_slot(int sock) {
     return &amg_fd_state[sock];
 }
 
-/* 该 socket 是否有待回放的 BIN 响应（超过 TTL 视为 fd 复用的陈旧标记） */
+/* 该 socket 是否有待回放的 BIN 响应（超时 TTL 视为 fd 复用的陈旧标记） */
 static int amg_pending(int sock) {
     AmgFdState *s = amg_fd_slot(sock);
     uint64_t now;
@@ -227,7 +473,7 @@ static void amg_pending_clear(int sock) {
     if (s) s->pending = 0;
 }
 
-/* 关闭/出错时回收该 fd 的状态；若是缓冲持有者，一并丢弃未发完的分片 */
+/* 关闭/出错时回收该 fd 的状态；若是缓冲持有者，一并丢弃未发完的分片。 */
 static void amg_conn_release(int sock) {
     amg_pending_clear(sock);
     if (amg_stream_fd == sock) {
@@ -243,7 +489,7 @@ static void amg_conn_release(int sock) {
 
 /*
  * sys_net 的 gethostbyname 被全局 hook：dmr.allmusic.com / dmrdev 的
- * 查询返回重定向 IP（一个仍在线的 HTTP 服务器），其余域名透传。
+ * 查询返回重定向 IP（一个仍在的 HTTP 服务器），其余域名透传。
  * IP 由预取 worker 解析 gnudb.gnudb.org 得到（真正的 DNS 查询会命中
  * 原函数，因为域名不匹配）。
  */
@@ -254,7 +500,7 @@ static void amg_conn_release(int sock) {
 static uint32_t       dns_redirect_ip = 0;      /* network byte order */
 
 /*
- * 注意：PS3 sys_net 的 net_hostent 全部是 32 位指针字段（u32），因此
+ * 注意：PS3 sys_net 的 net_hostent 全是 32 位指针字段（u32），因此
  * 伪造结构指向的辅助数组/字符串也必须以 32 位地址被访问——插件静态
  * 数据区位于低 32 位地址空间，直接强转即可。
  */
@@ -274,7 +520,12 @@ static void prefetch_worker(void *arg) {
 
     static unsigned char amg_scratch[AMG_MIN_SCRATCH_SIZE];
 
-    /* 解析重定向目标：任何可连的 80 端口 HTTP 服务都行，这里用 gnudb。
+    if (worker_stop) {          /* 刚起线程就被卸载：不再碰任何共享状态 */
+        worker_running = 0;
+        return;
+    }
+
+    /* 解析重定向目标：任何可连 80 端口 HTTP 服务都行，这里用 gnudb。
      * 该查询不匹配 dmr.*，会走原 netGetHostByName。 */
     if (dns_redirect_ip == 0) {
         struct net_hostent *he = netGetHostByName(AMG_DNS_REDIRECT_NAME);
@@ -347,10 +598,17 @@ static void prefetch_worker(void *arg) {
         cover_state = 2;
         debug_log(DEBUG_LEVEL_INFO, "Prefetch discarded (disc changed)");
         worker_running = 0;
-        if (respawn_pending) {
+        if (respawn_pending && !worker_stop) {
             respawn_pending = 0;
             prefetch_spawn();
         }
+        return;
+    }
+
+    if (worker_stop) {
+        /* 卸载中：不发布结果（模块马上要被卸掉），直接收手 */
+        debug_log(DEBUG_LEVEL_INFO, "Prefetch aborted (unloading)");
+        worker_running = 0;
         return;
     }
 
@@ -382,7 +640,7 @@ static void prefetch_worker(void *arg) {
     prepared_state = (prepared_len > 0) ? 1 : 2;
 
     worker_running = 0;
-    if (respawn_pending) {
+    if (respawn_pending && !worker_stop) {
         respawn_pending = 0;
         prefetch_spawn();
     }
@@ -395,44 +653,57 @@ static int prefetch_spawn(void) {
      * 原子占用单实例位。占不到说明上一次查询仍在跑——期间又插了新碟：
      * 递增 query_seq 作废旧结果，并登记一次补查（worker 结束时会执行）。
      */
-    if (__sync_lock_test_and_set(&worker_running, 1)) {
-        /*
-         * 同一张盘的重复请求（XMB 重试 / AMG 补查）：沿用进行中的查询，
-         * 不打断也不作废，recv 的序号校验仍能匹配到它的结果。
-         */
-        if (current_discid[0] &&
-            memcmp(worker_discid, current_discid, sizeof(worker_discid)) == 0) {
+    /* 锁内只做快照，锁外做占位/建线程，避免把 sysThreadCreate 关进临界区 */
+    {
+        char snap_discid[sizeof(current_discid)];
+        char snap_toc[sizeof(current_toc)];
+        int  snap_loaded;
+
+        disc_state_lock();
+        snap_loaded = discid_loaded && current_discid[0];
+        memcpy(snap_discid, current_discid, sizeof(snap_discid));
+        memcpy(snap_toc, current_toc, sizeof(snap_toc));
+        disc_state_unlock();
+
+        if (__sync_lock_test_and_set(&worker_running, 1)) {
+            /*
+             * 同一张盘的重复请求（XMB 重试 / AMG 补查）：沿用进行中的查询，
+             * 不打断也不作废，recv 的序号校验仍能匹配到它的结果。
+             */
+            if (snap_loaded &&
+                memcmp(worker_discid, snap_discid, sizeof(worker_discid)) == 0) {
+                return 0;
+            }
+
+            /*
+             * 期间插入了另一张碟：递增 query_seq 作废旧盘结果，并登记一次
+             * 补查（worker 结束时会用最新的 current_discid 执行）。
+             */
+            query_seq++;
+            prepared_len = 0;
+            cover_len = 0;
+            __sync_synchronize();
+            prepared_state = 2;  /* 让正在等待的 recv 立即放行原始响应 */
+            cover_state = 2;
+            respawn_pending = 1;
+            debug_log(DEBUG_LEVEL_INFO, "Prefetch busy, old result invalidated");
+
+            /* worker 可能恰好在标记前结束：补一次检查，避免补查请求丢失 */
+            if (!worker_running) {
+                respawn_pending = 0;
+                return prefetch_spawn();
+            }
             return 0;
         }
 
-        /*
-         * 期间插入了另一张碟：递增 query_seq 作废旧盘结果，并登记一次
-         * 补查（worker 结束时会用最新的 current_discid 执行）。
-         */
-        query_seq++;
-        prepared_len = 0;
-        cover_len = 0;
-        __sync_synchronize();
-        prepared_state = 2;      /* 让正在等待的 recv 立即放行原始响应 */
-        cover_state = 2;
-        respawn_pending = 1;
-        debug_log(DEBUG_LEVEL_INFO, "Prefetch busy, old result invalidated");
-
-        /* worker 可能恰好在标记前结束：补一次检查，避免补查请求丢失 */
-        if (!worker_running) {
-            respawn_pending = 0;
-            return prefetch_spawn();
+        if (!snap_loaded) {
+            worker_running = 0;
+            return -1;
         }
-        return 0;
-    }
 
-    if (!discid_loaded || !current_discid[0]) {
-        worker_running = 0;
-        return -1;
+        memcpy(worker_discid, snap_discid, sizeof(worker_discid));
+        memcpy(worker_toc, snap_toc, sizeof(worker_toc));
     }
-
-    memcpy(worker_discid, current_discid, sizeof(worker_discid));
-    memcpy(worker_toc, current_toc, sizeof(worker_toc));
     prepared_state = 0;
     prepared_len = 0;
     cover_state = 0;             /* 新碟：旧封面不可再用 */
@@ -450,6 +721,8 @@ static int prefetch_spawn(void) {
         worker_running = 0;
         return -1;
     }
+    /* 用后不 join：否则每次换碟都泄漏一个线程描述符 */
+    sysThreadDetach(tid);
     debug_log(DEBUG_LEVEL_INFO, "Prefetch worker started for %s", worker_discid);
     return 0;
 }
@@ -462,6 +735,10 @@ static void prefetch_wait(uint64_t seq, int max_wait_ms) {
         lv2syscall1(141, 20 * 1000);
         waited += 20;
     }
+    /* 读侧屏障：worker 是用 __sync_synchronize() 发布状态的，
+     * 这边看到状态之后必须同样 sync 一次，才保证随后的 prepared_buf
+     * 读取不会被硬件提前到状态可见之前。 */
+    __sync_synchronize();
     (void)seq;
 }
 
@@ -564,7 +841,7 @@ int parse_cddb_query(const char *request, char *discid_out,
     }
 
     int written = snprintf(toc_out, toc_out_size, "1+%ld+%u",
-                           track_count, (uint32_t)leadout);
+                                track_count, (uint32_t)leadout);
     if (written < 0 || (size_t)written >= toc_out_size) return -1;
 
     for (int idx = 0; idx < track_count; idx++) {
@@ -604,9 +881,9 @@ static int buffer_contains(const void *buf, ssize_t len, const char *needle) {
 
     if (!buf || !needle || len <= 0) return 0;
     /*
-     * 目标请求都很小（CDDB 查询 ~1KB，BIN 请求含 TOC 条件段也 <16KB），
+     * 目标请求都很小（CDDB 查询 ~1KB，BIN 请求和 TOC 条件段也 <16KB），
      * 超过阈值必然不是目标——XMB 的大块数据传输（更新下载等）全部经过
-     * send hook，不做全缓冲 O(n×m) 扫描，避免可观的 CPU 开销。
+     * send hook，不做全缓冲 O(n*m) 扫描，避免可观的 CPU 开销。
      */
     if (len > 16 * 1024) return 0;
     needle_len = strlen(needle);
@@ -620,23 +897,27 @@ static int buffer_contains(const void *buf, ssize_t len, const char *needle) {
 
 /*
  * 判断是否是 XMB 的 AMG BIN 请求（x3_amgsdk sub_7310 构建的特征串）。
- * "POST http://dmr.allmusic.com/sdkrequest HTTP/1.0" —— 绝对 URI 是
+ * "POST http://dmr.allmusic.com/sdkrequest HTTP/1.0" 是绝对 URI 形式的
  * 强特征，普通 HTTP 客户端不会这样写。
  */
 static int is_amg_bin_request(const void *buf, ssize_t len) {
     return buffer_contains(buf, len, "/sdkrequest HTTP/1.0");
 }
 
-static int load_disc_query_from_drive(void) {
+/*
+ * 读取光驱 TOC 并生成查询参数。
+ * 结果写调用方的缓冲，不直接碰 current_toc/current_discid ——
+ * 那两个是跨线程共享的，必须由一个统一的持锁点写入。
+ */
+static int load_disc_query_from_drive(char *discid_out, size_t discid_cap,
+                                      char *toc_out, size_t toc_cap) {
     CdromToc toc;
 
+    if (!discid_out || discid_cap < 9 || !toc_out || toc_cap < 2) return -1;
     if (toc_read(&toc) < 0) return -1;
-    if (toc_format_query(&toc, current_toc, sizeof(current_toc)) < 0) {
-        current_toc[0] = '\0';
-        return -1;
-    }
+    if (toc_format_query(&toc, toc_out, toc_cap) < 0) return -1;
 
-    toc_discid_str(&toc, current_discid);
+    toc_discid_str(&toc, discid_out);
     return 0;
 }
 
@@ -673,41 +954,82 @@ static ssize_t hooked_send(int sock, const void *buf, size_t len, int flags) {
         debug_log(DEBUG_LEVEL_VERBOSE, "CDDB request intercepted on socket %d", sock);
         debug_notify("CD detected! Reading TOC...");
 
+        /* 换碟：上一张盘可能还有未投递完的注入尾巴，直接丢弃。
+         * 免得 fd 号复用后把旧响应灌进新连接。 */
+        cddb_resp_len = 0;
+        cddb_resp_off = 0;
+        cddb_resp_sock = -1;
+        /* 换碟：下一次 BIN 请求重新按"专辑"处理。
+         * 没有这一步，amg_phase 一旦进入 IMAGE 就再也不会回到 ALBUM，
+         * 第二张碟若不走 CDDB 直接发 BIN，会被当成取图请求回封面。 */
+        amg_phase = AMG_PHASE_IDLE;
+
         /*
-         * 优先读取物理光驱；CFW 未开放 sys_storage 或 ATAPI 读取失败时，
-         * 回退到 XMB 自己生成的 CDDB 请求参数。
+         * 优先读取物理光驱；CFW 未开放 sys_storage / ATAPI 读取失败时，
+         * 回退用 XMB 自己生成的 CDDB 请求参数。
+         * 两条路都先写临时缓冲，再在锁内一次性提交到共享状态。
          */
-        if (load_disc_query_from_drive() == 0) {
-            debug_log(DEBUG_LEVEL_INFO, "TOC read from drive: discid=%s toc=%s",
-                      current_discid, current_toc);
-            debug_notify("TOC read: %s", current_discid);
-            discid_loaded = 1;
-            current_cddb_socket = sock;
-        } else if (parse_cddb_query(request, current_discid,
-                                    sizeof(current_discid), current_toc,
-                                    sizeof(current_toc)) == 0) {
-            debug_log(DEBUG_LEVEL_INFO, "TOC parsed from CDDB query: discid=%s toc=%s",
-                      current_discid, current_toc);
-            debug_notify("TOC from query: %s", current_discid);
-            discid_loaded = 1;
-            current_cddb_socket = sock;
-        } else {
-            debug_log(DEBUG_LEVEL_ERROR, "Failed to load TOC");
-            debug_notify("CD Info: TOC read FAILED!");
+        {
+            char tmp_discid[sizeof(current_discid)];
+            char tmp_toc[sizeof(current_toc)];
+            int  got = -1;
+
+            memset(tmp_discid, 0, sizeof(tmp_discid));
+            memset(tmp_toc, 0, sizeof(tmp_toc));
+
+            if (load_disc_query_from_drive(tmp_discid, sizeof(tmp_discid),
+                                           tmp_toc, sizeof(tmp_toc)) == 0) {
+                got = 0;
+                debug_log(DEBUG_LEVEL_INFO, "TOC read from drive: discid=%s toc=%s",
+                          tmp_discid, tmp_toc);
+                debug_notify("TOC read: %s", tmp_discid);
+            } else if (parse_cddb_query(request, tmp_discid, sizeof(tmp_discid),
+                                        tmp_toc, sizeof(tmp_toc)) == 0) {
+                got = 0;
+                debug_log(DEBUG_LEVEL_INFO,
+                          "TOC parsed from CDDB query: discid=%s toc=%s",
+                          tmp_discid, tmp_toc);
+                debug_notify("TOC from query: %s", tmp_discid);
+            } else {
+                debug_log(DEBUG_LEVEL_ERROR, "Failed to load TOC");
+                debug_notify("CD Info: TOC read FAILED!");
+            }
+
+            if (got == 0) {
+                disc_state_lock();
+                memcpy(current_discid, tmp_discid, sizeof(current_discid));
+                memcpy(current_toc, tmp_toc, sizeof(current_toc));
+                discid_loaded = 1;
+                current_cddb_socket = sock;
+                disc_state_unlock();
+            }
         }
 
         /* discid 就绪立即起后台查询——充分利用 send 到 recv 之间的时间窗 */
         if (discid_loaded) prefetch_spawn();
     }
 
-    /* XMB 的 AMG BIN 请求（封面链路）：只标记本 socket，推进状态机 */
+    /* XMB 的 AMG BIN 请求（封面链路）：只标记该 socket，推进状态机 */
     if (ret > 0 && is_amg_bin_request(buf, ret)) {
         amg_pending_set(sock);   /* 只有该 fd 的下一次 recv 会回放 */
         if (amg_phase == AMG_PHASE_IDLE) {
-            /* XMB 未走 CDDB 而直接 AMG：这里补触发预取 */
+            /* XMB 未走 CDDB 而直接要 AMG：这里补触发预取 */
             amg_phase = AMG_PHASE_ALBUM;
-            if (!discid_loaded && load_disc_query_from_drive() == 0) {
-                discid_loaded = 1;
+            {
+                char tmp_discid[sizeof(current_discid)];
+                char tmp_toc[sizeof(current_toc)];
+
+                memset(tmp_discid, 0, sizeof(tmp_discid));
+                memset(tmp_toc, 0, sizeof(tmp_toc));
+                if (load_disc_query_from_drive(tmp_discid, sizeof(tmp_discid),
+                                               tmp_toc, sizeof(tmp_toc)) == 0) {
+                    disc_state_lock();
+                    memcpy(current_discid, tmp_discid, sizeof(current_discid));
+                    memcpy(current_toc, tmp_toc, sizeof(current_toc));
+                    discid_loaded = 1;
+                    current_cddb_socket = sock;
+                    disc_state_unlock();
+                }
             }
             prefetch_spawn();
             debug_log(DEBUG_LEVEL_INFO, "AMG BIN request (album phase), sock=%d", sock);
@@ -721,14 +1043,14 @@ static ssize_t hooked_send(int sock, const void *buf, size_t len, int flags) {
 }
 
 /* ------------------------------------------------------------------ */
-/* DNS 重定向 hook                                                        */
+/* DNS 重定向 hook                                                       */
 /* ------------------------------------------------------------------ */
 
 /*
  * sys_net 的 netGetHostByName 是 PS3 唯一的 DNS 入口（没有 BSD 风格的
  * gethostbyname 原生导出），XMB 与本插件共用，全局 hook 只此一处：
  * 仅对 dmr.allmusic.com / dmrdev 返回重定向 hostent，其余域名透传原始
- * 实现。dmr.allmusic.com 已停运，没有这一步 XMB 的取图请求在 DNS 层就
+ * 实现。dmr.allmusic.com 已停运，没有这一层 XMB 的取图请求在 DNS 层就
  * 失败，封面链路无从谈起。
  */
 static struct net_hostent *hooked_gethostbyname(const char *name) {
@@ -772,25 +1094,32 @@ static void dns_redirect_hostent_init(void) {
  * 失败一律放行原始响应，让 XMB 走正常失败路径。
  */
 static ssize_t amg_stream_response(int sock, void *buf, size_t len,
-                                   ssize_t orig_ret) {
+                                   ssize_t orig_ret, int flags) {
+    const int is_peek = (flags & MSG_PEEK) != 0;
+    int peek_saved_off = 0;
+
     /* 继续给本 socket 的分片（只有缓冲持有者能读） */
     if (amg_stream_fd == sock && amg_resp_len > 0 && amg_resp_off < amg_resp_len) {
         int avail = amg_resp_len - amg_resp_off;
         int n = ((int)len < avail) ? (int)len : avail;
+        peek_saved_off = amg_resp_off;
         memcpy(buf, amg_resp_buf + amg_resp_off, (size_t)n);
         amg_resp_off += n;
-        if (amg_resp_off >= amg_resp_len) {
+        if (amg_resp_off >= amg_resp_len && !is_peek) {
             amg_resp_len = 0;
             amg_resp_off = 0;
             __sync_lock_test_and_set(&amg_stream_fd, -1);
         }
+        /* peek 探针（vsh 0x582324，1 字节 MSG_PEEK|MSG_DONTWAIT）拿到就扔，
+         * 不能让它推进偏移，否则注入响应会被逐字节吃掉。 */
+        if (is_peek) amg_resp_off = peek_saved_off;
         return (ssize_t)n;
     }
 
-    /* 别的连接正在回放：绝不读取/覆盖它的缓冲，放行原始数据 */
+    /* 别的连接正在回放：绝不读或覆盖它的缓冲，放行原始数据 */
     if (amg_stream_fd != -1) return orig_ret;
 
-    /* 原子认领缓冲，避免两个连接同时构建 */
+    /* 原子认领缓冲，避免两个连接同时构造 */
     if (__sync_val_compare_and_swap(&amg_stream_fd, -1, sock) != -1)
         return orig_ret;
 
@@ -810,7 +1139,7 @@ static ssize_t amg_stream_response(int sock, void *buf, size_t len,
             amg_conn_release(sock);
             return orig_ret;
         }
-        /* x3_amgsdk 自带 HTTP 解析（sub_72A4 找 \r\n\r\n），需要包头 */
+        /* x3_amgsdk 自带 HTTP 解析（sub_72A4 找 CRLF 空行），需要包体 */
         int header_len = snprintf((char *)amg_resp_buf, AMG_HTTP_HEADER_MAX,
                                   "HTTP/1.0 200 OK\r\n"
                                   "Content-Type: application/octet-stream\r\n"
@@ -861,10 +1190,12 @@ static ssize_t amg_stream_response(int sock, void *buf, size_t len,
         int n = ((int)len < avail) ? (int)len : avail;
         memcpy(buf, amg_resp_buf + amg_resp_off, (size_t)n);
         amg_resp_off += n;
-        if (amg_resp_off >= amg_resp_len) {
+        if (!is_peek && amg_resp_off >= amg_resp_len) {
             amg_resp_len = 0;
             amg_resp_off = 0;
             __sync_lock_test_and_set(&amg_stream_fd, -1);
+        } else if (is_peek) {
+            amg_resp_off = 0;      /* peek：下一轮的正式 recv 从第 0 字节开始 */
         }
         debug_log(DEBUG_LEVEL_VERBOSE, "AMG response %d bytes (first %d)",
                   amg_resp_len, n);
@@ -880,6 +1211,16 @@ static ssize_t hooked_recv(int sock, void *buf, size_t len, int flags) {
     ssize_t ret =
         ((recv_func_t)&recv_trampoline_descriptor)(sock, buf, len, flags);
 
+    /*
+     * 上一轮注入还没投递完：优先续传。
+     * 必须放在 ret<=0 之前 —— 原响应比我们的替换短时，最后一轮 ret 会是 0
+     * （对端关闭），提前 return 0 会把我们的尾巴截断。
+     */
+    if (cddb_resp_len > 0 && cddb_resp_off < cddb_resp_len &&
+        sock == cddb_resp_sock) {
+        return cddb_serve(sock, buf, len, ret, flags);
+    }
+
     if (ret <= 0) {
         /*
          * 只在对端关闭（ret==0）时回收该 fd 的 AMG 状态。
@@ -893,7 +1234,7 @@ static ssize_t hooked_recv(int sock, void *buf, size_t len, int flags) {
 
     /* AMG BIN 通道（封面链路）：只响应本 socket 自己的请求/分片 */
     if (sock == amg_stream_fd || amg_pending(sock)) {
-        return amg_stream_response(sock, buf, len, ret);
+        return amg_stream_response(sock, buf, len, ret, flags);
     }
 
     if (sock != current_cddb_socket) return ret;
@@ -907,7 +1248,7 @@ static ssize_t hooked_recv(int sock, void *buf, size_t len, int flags) {
 
     /*
      * 查询已由 send hook 交给后台 worker；这里只等结果。
-     * 典型情况下 send→recv 的时间窗足够 worker 完成（DNS/TLS 已并行），
+     * 典型情况下 send->recv 的时间窗足够 worker 完成（DNS/TLS 已并行），
      * 等待接近 0；最坏情况受 mb_http_get 的 10 秒超时保护，不会无限卡住。
      * 等待超时或 worker 失败时放行原始 CDDB 响应，不破坏 XMB 行为。
      */
@@ -919,21 +1260,33 @@ static ssize_t hooked_recv(int sock, void *buf, size_t len, int flags) {
         return ret;
     }
     int response_len = prepared_len;
-    if (response_len <= 0 || response_len > (int)len) {
+    /*
+     * 只校验注入缓冲容量。不能拿本次 recv 的 len 当上限：一次 recv 的
+     * 缓冲通常只有 1~4KB，而 AMG 记录可能几十 KB，多出来的部分正是由
+     * cddb_serve() 按 1:1 账目分片投递的。按 len 拒绝会让大专辑永远
+     * 走回原始响应。
+     */
+    if (response_len <= 0 || response_len > (int)sizeof(cddb_resp_buf)) {
         debug_log(DEBUG_LEVEL_ERROR, "Prepared response too large: %d > %d",
-                  response_len, (int)len);
+                  response_len, (int)sizeof(cddb_resp_buf));
         return ret;
     }
 
-    /* 用预取结果替换原始响应 */
-    memcpy(buf, prepared_buf, response_len);
+    /* 挂到注入缓冲，按 1:1 规则投递第一片（不再直接 memcpy 到 buf，
+     * 否则 response_len != ret 时调用方的字节账目会错位） */
+    memcpy(cddb_resp_buf, prepared_buf, (size_t)response_len);
+    cddb_resp_len  = response_len;
+    cddb_resp_off  = 0;
+    cddb_resp_sock = sock;
 
     /* 本轮结果已消费，重置 disc 状态等待下一张盘 */
     prepared_state = 0;
+    disc_state_lock();
     discid_loaded = 0;
     current_cddb_socket = -1;
     current_discid[0] = '\0';
     current_toc[0] = '\0';
+    disc_state_unlock();
 
     /*
      * 专辑响应（含封面图像引用）已交给 XMB：接下来它会向
@@ -942,7 +1295,10 @@ static ssize_t hooked_recv(int sock, void *buf, size_t len, int flags) {
     __sync_synchronize();
     amg_phase = AMG_PHASE_IMAGE;
 
-    return (ssize_t)response_len;
+    {
+        ssize_t served = cddb_serve(sock, buf, len, ret, flags);
+        return (served > 0) ? served : ret;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -950,14 +1306,14 @@ static ssize_t hooked_recv(int sock, void *buf, size_t len, int flags) {
 /* ------------------------------------------------------------------ */
 
 /*
- * 生成加载立即数到寄存器并跳转的指令序列
+ * 生成加载立即数到寄存器并跳转的指令序列。
  * lis r12, hi
  * ori r12, r12, lo
  * mtctr r12
  * bctr
  */
 static void ppc_load_and_jump(uint32_t *code, void *target) {
-    uint64_t addr = (uint64_t)target;
+    uint64_t addr = (uint64_t)(uintptr_t)target;
     uint32_t hi = (addr >> 16) & 0xFFFF;
     uint32_t lo = addr & 0xFFFF;
     
@@ -973,7 +1329,7 @@ static void ppc_load_and_jump(uint32_t *code, void *target) {
  */
 static void ppc_load_toc_and_jump(uint32_t *code, void *target,
                                   uint64_t toc) {
-    uint64_t addr = (uint64_t)target;
+    uint64_t addr = (uint64_t)(uintptr_t)target;
 
     code[0] = 0x3C400000 | ((toc >> 16) & 0xFFFF);  /* lis r2, toc@h */
     code[1] = 0x60420000 | (toc & 0xFFFF);          /* ori r2,r2,toc@l */
@@ -1006,21 +1362,20 @@ static void flush_instruction_cache(void *address, size_t size) {
  *
  * PSL1GHT：netRecv_stub 符号直接指向 OPD {entry,toc,0}，直接解引用即可。
  *
- * PS3DK：recv_stub 符号指向 .sceStub.text 里的桩函数代码（NOTYPE, size=0）：
- *     lis   r12, HI       (0x3d80HHHH)
- *     lwz   r12, LO(r12)  (0x818cLLLL)   -> r12 = *(HI:LO) = OPD 地址
- *     lwz   r0,  0(r12)   -> entry
- *     lwz   r2,  4(r12)   -> toc
- *     mtctr r0; bctr
- * LV2 加载 PRX 时把 HI:LO 处填成真实 sys_net 函数的 OPD（vsh/sys_net 共享），
- * 因此必须模拟 lis/lwz 解出 OPD，再从 OPD 取 entry/toc。
- * 之前错误地把桩函数头 4 字节机器码当 OPD 读，得到 0x1d674 这种假地址。
+ * PS3DK：recv_stub 是 .data.sceFStub 段里的 4 字节 OBJECT（GLOBAL, size=4），
+ * 不是代码桩。LV2 加载 PRX 时把该变量填成真实 sys_net 函数 OPD 的地址，
+ * 因此变量值本身就是 OPD 指针，直接解引用取 entry/toc 即可。
+ *
+ * 历史误区（已废弃）：曾以为 recv_stub 指向 .sceStub.text 的桩函数代码，
+ * 试图模拟 lis/lwz 手工解 OPD。实测证明变量值就是 OPD 地址，
+ * 一次解引用即可，解出的 entry（如 0x1d674）处是有效函数序言。
  */
 static int resolve_net_export(uint32_t stub,
                               void **entry_out, uint64_t *toc_out) {
     const FunctionDescriptor32 *descriptor;
 
     if (!stub || !entry_out || !toc_out) return -1;
+    /* stub = recv_stub 变量的值 = OPD 地址；转成指针解引用 */
     descriptor = (const FunctionDescriptor32 *)(uintptr_t)stub;
     if (!descriptor->entry || !descriptor->toc) return -1;
 
@@ -1065,57 +1420,354 @@ static int resolve_net_export(uint32_t stub,
     return 0;
 }
 
-static int write_process_memory(void *address, const void *data, size_t size) {
-    s32 result;
-    debug_trace("wpm: enter");
+/*
+ * ghbn 的序言只能在运行时读到 —— sys_net 躺在 SCE 加密的 dev_flash 分区里，
+ * 不像 vsh 那样能静态反汇编，所以没法写死 6 个字比对。
+ * 退一步检查"这 24 字节能不能被原样搬到别的页上执行"：
+ *
+ *  1) 不能含分支（bc/b/bl/bclr/bcctr）：搬走后相对位移全部失效；
+ *  2) 不能含 blr：说明函数体不足 24 字节，entry+24 会跳进隔壁函数；
+ *  3) 不能含 0x00000000：函数间隙填充，解出来不是指令；
+ *  4) 至少含一条序言特征（mflr r0，或对 r1 的 64 位 store）。
+ *
+ * 宁严勿宽：判不过就只是不装 DNS hook（封面链路降级），
+ * 比跳飞一条 vsh 线程好。
+ */
+static int ghbn_prologue_replayable(const uint32_t *w) {
+    int prologue_seen = 0;
+
+    for (int i = 0; i < 6; i++) {
+        uint32_t insn = w[i];
+        uint32_t op = insn >> 26;
+
+        if (insn == 0) return 0;                 /* 填充 */
+        if (op == 16 || op == 18) return 0;      /* bc / b, bl */
+        if (op == 19) {
+            uint32_t xo = (insn >> 1) & 0x3FF;
+            if (xo == 16 || xo == 528) return 0; /* bclr / bcctr，含 blr */
+        }
+        if (insn == 0x7C0802A6u) prologue_seen = 1;                 /* mflr r0 */
+        if (op == 62 && ((insn >> 21) & 0x1F) == 1) prologue_seen = 1; /* 对 r1 的 64 位 store（RA=1） */
+    }
+    return prologue_seen;
+}
+static int hex_u32(char *dst, uint32_t v) {
+    static const char digits[] = "0123456789abcdef";
+    char tmp[8];
+    int n = 0, w = 0;
+    do { tmp[n++] = digits[v & 0xF]; v >>= 4; } while (v);
+    while (n > 0) dst[w++] = tmp[--n];
+    return w;
+}
+
+/*
+ * PS3MAPI 调用统一走 return_to_user_prog：lv2syscallN 宏把 syscall 返回值
+ * 放进 r3（p1），官方 API 用该宏取出。直接读 p1 属宏内部变量越界访问，
+ * 虽然碰巧可用但依赖编译器实现，这里改为标准写法。
+ */
+static int ps3mapi_get_core_version(void) {
+    lv2syscall3(8, SYSCALL8_OPCODE_PS3MAPI,
+                PS3MAPI_OPCODE_GET_CORE_VERSION, 0);
+    return_to_user_prog(int);
+}
+
+/* ------------------------------------------------------------------ */
+/* 写原语：三档 + 上机自检                                                */
+/* ------------------------------------------------------------------ */
+
+/*
+ * PS3MAPI 核心版本只探一次并缓存，判据与 ps3mapi-lib 的 has_ps3mapi() 一致。
+ * 这一行必须出现在真机日志里：它是"到底有没有 PS3MAPI"的唯一判据，
+ * 比 SET 的返回值可靠（返回值在无接管时是垃圾）。
+ */
+static int ps3mapi_core_version = 0;
+static int ps3mapi_core_probed  = 0;
+
+static int ps3mapi_core(void) {
+    if (!ps3mapi_core_probed) {
+        ps3mapi_core_probed = 1;
+        ps3mapi_core_version = ps3mapi_get_core_version();
+        debug_log(DEBUG_LEVEL_INFO, "probe: ps3mapi core=0x%x (need>=0x%x)",
+                  (u32)ps3mapi_core_version, (u32)PS3MAPI_CORE_MINVERSION);
+    }
+    return ps3mapi_core_version;
+}
+
+static int ps3mapi_available(void) {
+    return ps3mapi_core() >= PS3MAPI_CORE_MINVERSION;
+}
+
+/* PS3MAPI 档：参数序与 ps3mapi-lib 原文一致 (pid, addr, buf, size)。 */
+static s32 ps3mapi_write_mem(void *address, const void *data, size_t size) {
+    lv2syscall6(8, SYSCALL8_OPCODE_PS3MAPI, PS3MAPI_OPCODE_SET_PROC_MEM,
+                (u64)(u32)sysProcessGetPid(), (u64)(uintptr_t)address,
+                (u64)(uintptr_t)data, (u64)size);
+    return_to_user_prog(s32);
+}
+
+static s32 ps3mapi_read_mem(void *address, void *buf, size_t size) {
+    lv2syscall6(8, SYSCALL8_OPCODE_PS3MAPI, PS3MAPI_OPCODE_GET_PROC_MEM,
+                (u64)(u32)sysProcessGetPid(), (u64)(uintptr_t)address,
+                (u64)(uintptr_t)buf, (u64)size);
+    return_to_user_prog(s32);
+}
+
+/*
+ * 原生档：syscall 201/200。注意参数序是 (pid, addr, size, buf)——
+ * 与 PS3MAPI 的 (pid, addr, buf, size) 相反，抄的时候别顺手改错。
+ */
+static s32 native_write_mem(void *address, const void *data, size_t size) {
+    lv2syscall4(LV2_SC_PROC_WRITE_MEM, (u64)(u32)sysProcessGetPid(),
+                (u64)(uintptr_t)address, (u64)size, (u64)(uintptr_t)data);
+    return_to_user_prog(s32);
+}
+
+static s32 native_read_mem(void *address, void *buf, size_t size) {
+    lv2syscall4(LV2_SC_PROC_READ_MEM, (u64)(u32)sysProcessGetPid(),
+                (u64)(uintptr_t)address, (u64)size, (u64)(uintptr_t)buf);
+    return_to_user_prog(s32);
+}
+
+/*
+ * 读回校验：两条读路径都试，任一命中即算写入成功。
+ * （避免"写用 PS3MAPI 成功、但 200 不可用"这种组合被误判成失败。）
+ */
+static int readback_matches(void *address, const void *data, size_t size) {
+    const uint8_t *cur = (const uint8_t *)(uintptr_t)address;
+    uint8_t native_buf[64];
+    uint8_t api_buf[64];
+    size_t n = size > sizeof(native_buf) ? sizeof(native_buf) : size;
+    int nonzero = 0, match = 0;
 
     /*
-     * Cobra/Mamba 等 CFW 的 PS3MAPI set-process-memory 能写 RX 页面。
-     * PS3HEN 虽也提供该 opcode，但其运行时 vsh 补丁可能使 hook 目标与
-     * 本插件假设不符，故 HEN 不在支持范围内（见 README）。
-     * boot_plugins.txt 本身也依赖这类 payload，因此不可用时直接拒绝
-     * 安装 hook，避免普通 memcpy 触发 VSH 崩溃。
+     * 直接读最可信：目标页在 vsh 进程里本来就只禁写不禁读（R X 段），
+     * 我们读到的就是执行线程接下来会取到的字节，而且不依赖任何 syscall，
+     * 所以它排在两条读 syscall 之前。
      */
-    lv2syscall6(8,
-                SYSCALL8_OPCODE_PS3MAPI,
-                PS3MAPI_OPCODE_SET_PROCESS_MEM,
-                (u64)(u32)sysProcessGetPid(),
-                (u64)address,
-                (u64)data,
-                (u64)size);
-    result = (s32)p1;
-    {
-        char m[96];
-        int n = 0;
-        const char *p = "wpm: sc8 rc=0x";
-        while (*p) m[n++] = *p++;
-        uint64_t v = (uint64_t)(u32)result;
-        for (int s = 28; s >= 0; s -= 4) {
-            unsigned nib = (unsigned)((v >> s) & 0xF);
-            m[n++] = nib < 10 ? (char)('0' + nib) : (char)('a' + nib - 10);
-        }
-        m[n] = 0;
-        debug_trace(m);
+    if (memcmp(cur, data, n) == 0) return 0;
+
+    memset(native_buf, 0, sizeof(native_buf));
+    if (native_read_mem(address, native_buf, n) == 0 &&
+        memcmp(native_buf, data, n) == 0) {
+        return 0;
     }
-    /* 不信任 SET 返回值（PS3MAPI 成功时可能非 0）；用 GET_PROC_MEM 读回验证。 */
-    debug_trace("wpm: verify via GET_PROC_MEM");
-    {
-        uint8_t check[64];
-        size_t csize = size > sizeof(check) ? sizeof(check) : size;
-        memset(check, 0, sizeof(check));
-        lv2syscall6(8, SYSCALL8_OPCODE_PS3MAPI, PS3MAPI_OPCODE_GET_PROCESS_MEM,
-                    (u64)(u32)sysProcessGetPid(), (u64)address,
-                    (u64)(uintptr_t)check, (u64)csize);
-        debug_trace("wpm: GET returned");
-        if (memcmp(check, data, csize) != 0) {
-            debug_trace("wpm: readback MISMATCH");
-            return -1;
+    if (ps3mapi_available()) {
+        memset(api_buf, 0, sizeof(api_buf));
+        if (ps3mapi_read_mem(address, api_buf, n) == 0 &&
+            memcmp(api_buf, data, n) == 0) {
+            return 0;
         }
-        debug_trace("wpm: readback OK");
     }
-    debug_trace("wpm: before icache flush");
-    flush_instruction_cache(address, size);
-    debug_trace("wpm: done");
+    /* 诊断：区分"完全没写进去"(全 0/全 FF) 与"写了但内容错"（参数序/地址偏差）。
+     * 计数取直接读到的那份，它反映的就是内存现状。 */
+    for (size_t i = 0; i < n; i++) {
+        if (cur[i]) nonzero++;
+        if (cur[i] == ((const uint8_t *)data)[i]) match++;
+    }
+    debug_log(DEBUG_LEVEL_ERROR, "wpm: readback MISMATCH nonzero=%d match=%d/%d",
+              nonzero, match, (int)n);
+    return -1;
+}
+
+/*
+ * 上机自检：第一笔写入花在插件自己的 .text 上。
+ *
+ * 为什么必须先自检：回滚依赖同一个写原语。如果写不进去却已经把 vsh 的
+ * 24 字节改成跳板，那就既跑不起来也退不回去，只能重启。所以顺序只能是
+ * "先用自己页证明原语可用 -> 再动 vsh"，自检不过就一个字节都不碰。
+ *
+ * .text 是 AX 段，与 hook 目标页同类；探针区只在本插件内，写坏了也只是
+ * 插件自己出问题，重启即恢复。注意这里不能用普通赋值去"清零"探针区
+ * （R X 页上用户态 store 会触发 DSI），只用两档写原语去写它。
+ */
+__asm__(
+    ".pushsection .text,\"ax\",@progbits\n"
+    ".balign 16\n"
+    "write_probe_canary:\n"
+    ".space 32\n"
+    ".popsection\n"
+);
+extern uint32_t write_probe_canary[8];
+
+/* 验证通过的档位：0=未知 1=PS3MAPI 2=native201 */
+static int write_tier = 0;
+
+/* ghbn 跳板：同样放在自己的 .text（原先是 PROC_PAGE_ALLOCATE 分配的页）。 */
+__asm__(
+    ".pushsection .text,\"ax\",@progbits\n"
+    ".balign 16\n"
+    "ghbn_trampoline_area:\n"
+    ".space 64\n"
+    ".popsection\n"
+);
+extern uint32_t ghbn_trampoline_area[16];
+
+static int write_primitive_self_test(void) {
+    static const uint32_t pat_api[6] = {
+        0x11223344u, 0x55667788u, 0x99AABBCCu,
+        0xDDEEFF00u, 0x0BADF00Du, 0xC0FFEE11u
+    };
+    static const uint32_t pat_native[6] = {
+        0xCAFEBABEu, 0xDEADBEEFu, 0x1234ABCDu,
+        0x5678EF01u, 0x0F1E2D3Cu, 0xA5A5A5A5u
+    };
+    uint32_t back[6];
+    int api_ok = 0, native_ok = 0;
+
+    /* A 档：PS3MAPI。探针区初始内容是 0（.space 在 progbits 段里就是零），
+     * 与下面的 pattern 必然不同，所以"恰好相等"不可能发生。
+     * 校验一律用直接读：探针区可读，且读到的就是执行线程会看到的字节。 */
+    if (ps3mapi_available()) {
+        s32 rc = ps3mapi_write_mem(write_probe_canary, pat_api,
+                                   sizeof(pat_api));
+        memset(back, 0, sizeof(back));
+        memcpy(back, write_probe_canary, sizeof(back));
+        api_ok = (memcmp(back, pat_api, sizeof(pat_api)) == 0);
+        debug_log(DEBUG_LEVEL_INFO, "probe A ps3mapi rc=0x%x readback=%s",
+                  (u32)rc, api_ok ? "OK" : "MISMATCH");
+    } else {
+        debug_trace("probe A skipped: no PS3MAPI");
+    }
+
+    /* B 档：原生 201 */
+    {
+        s32 rc = native_write_mem(write_probe_canary, pat_native,
+                                  sizeof(pat_native));
+        memset(back, 0, sizeof(back));
+        memcpy(back, write_probe_canary, sizeof(back));
+        native_ok = (memcmp(back, pat_native, sizeof(pat_native)) == 0);
+        debug_log(DEBUG_LEVEL_INFO, "probe B native201 rc=0x%x readback=%s",
+                  (u32)rc, native_ok ? "OK" : "MISMATCH");
+        debug_log(DEBUG_LEVEL_INFO, "probe B seen[0]=0x%x want=0x%x",
+                  (u32)back[0], (u32)pat_native[0]);
+    }
+
+    if (api_ok)         write_tier = 1;
+    else if (native_ok) write_tier = 2;
+
+    if (write_tier == 0) {
+        debug_trace("probe: NO working write primitive -- refuse to touch vsh");
+        return -1;
+    }
+    debug_log(DEBUG_LEVEL_INFO, "probe: write tier=%d (%s)", write_tier,
+              write_tier == 1 ? "ps3mapi" : "native201");
+    return 0;
+}
+
+
+/*
+ * 写内存：三档，逐档读回校验，谁成功用谁。
+ *
+ *   1) PS3MAPI SET_PROC_MEM  —— core >= 0x0120 才试，否则整档跳过；
+ *   2) 原生 syscall 201      —— 不依赖任何 payload，自进程由 LV2 放行；
+ *   3) 都不成就返回 -1，调用方不得再动补丁。
+ *
+ * 探针阶段已经在插件自己的 .text 上证明过一轮，这里每次都再验一遍：
+ * 目标页（vsh text，R X）与插件页的写限制可能不同，读回才是唯一可信判据。
+ */
+static int write_process_memory(void *address, const void *data, size_t size) {
+    if (!address || !data) return -1;
+    if (size == 0) return 0;
+
+    if (write_tier != 2 && ps3mapi_available()) {
+        s32 rc = ps3mapi_write_mem(address, data, size);
+        if (readback_matches(address, data, size) == 0) {
+            write_tier = 1;
+            debug_log(DEBUG_LEVEL_VERBOSE, "wpm: OK via ps3mapi rc=0x%x", (u32)rc);
+            flush_instruction_cache(address, size);
+            return 0;
+        }
+        debug_log(DEBUG_LEVEL_ERROR, "wpm: ps3mapi ineffective rc=0x%x", (u32)rc);
+    }
+
+    {
+        s32 rc = native_write_mem(address, data, size);
+        if (readback_matches(address, data, size) == 0) {
+            write_tier = 2;
+            debug_log(DEBUG_LEVEL_VERBOSE, "wpm: OK via native201 rc=0x%x", (u32)rc);
+            flush_instruction_cache(address, size);
+            return 0;
+        }
+        debug_log(DEBUG_LEVEL_ERROR, "wpm: native201 ineffective rc=0x%x", (u32)rc);
+    }
+
+    debug_trace("wpm: FAILED on all tiers");
+    return -1;
+}
+
+/*
+ * 打入口补丁时的写入顺序：让"中间态"本身也仍可执行。
+ *
+ * 这 6 条指令会被活线程随时执行，4 字节写入做不到原子，只能挑一个中间态
+ * 不致命的顺序：
+ *   打补丁：先写 [1..5]，最后写 [0]。
+ *       中间态 = 原 stdu r1,-160(r1) + 我们的 r2/r12/mtctr/bctr；
+ *       此时若有线程进来，它能跑通（只是多占一个栈帧）。
+ *   回滚：先写回 [0]，再写回 [1..5]。
+ *       中间态 = 原 stdu + 原后续指令，等价于"还没打过"。
+ * 反过来写会出现"原 stdu 之后接半条跳转"，那才是真会崩的形态。
+ */
+static int patch_entry_code(void *entry, const uint32_t code[6],
+                            const uint32_t *restore) {
+    if (!entry) return -1;
+
+    /* 先写 [1..5]，全部落地后再写 [0] */
+    for (int i = 1; i < 6; i++) {
+        uint32_t *dst = (uint32_t *)entry + i;
+        if (write_process_memory(dst, &code[i], sizeof(uint32_t)) < 0) {
+            goto fail;
+        }
+    }
+    __asm__ __volatile__("sync" : : : "memory");
+    if (write_process_memory(entry, &code[0], sizeof(uint32_t)) < 0) {
+        goto fail;
+    }
+    flush_instruction_cache(entry, 6 * sizeof(uint32_t));
+    return 0;
+
+fail:
+    /*
+     * 半装状态是最危险的：入口前几条已经是跳转、后面还是原指令。
+     * 此时先用原值把 [0] 盖回（入口立刻退回原 stdu），再逐条恢复 [1..5]。
+     * 恢复本身用的还是同一个原语，可能同样失败——那就只能靠重启，
+     * 但无论如何不要停在"入口是半条跳转"的形态上。
+     */
+    if (restore) {
+        (void)write_process_memory(entry, &restore[0], sizeof(uint32_t));
+        for (int i = 1; i < 6; i++) {
+            (void)write_process_memory((uint32_t *)entry + i, &restore[i],
+                                       sizeof(uint32_t));
+        }
+        flush_instruction_cache(entry, 6 * sizeof(uint32_t));
+        debug_trace("patch: partial failure, original words restored");
+    }
+    return -1;
+}
+
+/*
+ * 打 OPD 补丁：只改描述符的第 0 个字（entry），第 1 个字（toc）原样保留。
+ *
+ * 为什么比 .text 补丁安全：
+ *   - 目标在 RW 数据段，不存在"页只读"问题（0x00717bd0 那种失败的根因）；
+ *   - 4 字节对齐 store 本身原子，不存在"半条跳转"的中间态，无需写入顺序技巧；
+ *   - 代码页没动过，不需要 icache；恢复就是把原 entry 写回。
+ *
+ * 写入仍走 write_process_memory：它内部逐档读回校验，失败时已经把目标
+ * 数据留在原状的需求由调用方负责——这里在失败路径上主动写回原值。
+ */
+static int patch_opd_entry(uint32_t *opd, uint32_t new_entry, uint32_t *saved) {
+    uint32_t cur;
+
+    if (!opd) return -1;
+    cur = *opd;                       /* 同进程直读，描述符一定可读 */
+    if (saved) *saved = cur;
+    if (cur == new_entry) return 0;
+
+    if (write_process_memory(opd, &new_entry, sizeof(new_entry)) < 0) {
+        (void)write_process_memory(opd, &cur, sizeof(cur));
+        return -1;
+    }
+    __asm__ __volatile__("sync" : : : "memory");
     return 0;
 }
 
@@ -1134,17 +1786,95 @@ static int write_process_memory(void *address, const void *data, size_t size) {
 void hook_net_log_status(const char *tag) {
     const unsigned char *ipb = (const unsigned char *)&dns_redirect_ip;
     debug_log(DEBUG_LEVEL_INFO,
-              "=== status[%s]: hooks recv=%s send=%s dns=%s, dns_ip=%u.%u.%u.%u, "
+              "=== status[%s]: hooks recv=%s send=%s mode=%s dns=%s, dns_ip=%u.%u.%u.%u, "
               "discid=%s, toc=%s, mb_cache=%d/%d, cover_cache=%s ===",
               tag ? tag : "?",
               original_recv_entry ? "OK" : "FAIL",
               original_send_entry ? "OK" : "FAIL",
-              dns_hook_active ? "OK" : "FAIL",
+              (recv_hook_via_opd || send_hook_via_opd) ? "opd"
+                  : ((original_recv_entry || original_send_entry) ? "text" : "-"),
+              dns_hook_active ? (ghbn_hook_via_opd ? "opd" : "text") : "FAIL",
               ipb[0], ipb[1], ipb[2], ipb[3],
               current_discid[0] ? current_discid : "(none)",
               current_toc[0] ? current_toc : "(none)",
               mb_cache_count(), CACHE_SIZE,
               cached_cover_len > 0 ? "yes" : "no");
+}
+
+/*
+ * 校验 hook 目标确实是预期的 net 系统调用包装。
+ *
+ * 4.91 OFW 里 recv/send 的实体是 libnet 的两个薄包装（不是 direct stub）：
+ *   recv(s,buf,len,flags) -> extsw/clrldi 归一化参数 -> li r11,707 -> sc
+ *   send(s,buf,len,flags) -> 同上                       -> li r11,710 -> sc
+ * 707 = sys_net_bnet_recvfrom、710 = sys_net_bnet_sendto；第 5/6 参数
+ * （sockaddr/addrlen）固定为 0，这正是 BSD recv()/send() 的语义。
+ *
+ * 因此目标函数体内必然出现 "li r11,imm" 紧接 "sc" 的序列。若解析出的
+ * 入口里找不到这个序列、或号码对不上，说明导出台账与本固件不符——此时
+ * 绝不能打补丁：跳到错误的函数体会直接带崩 VSH。故只跳过、不改内存。
+ */
+#define SYS_NET_RECVFROM_4_91  707   /* 0x2C3 */
+#define SYS_NET_SENDTO_4_91    710   /* 0x2C6 */
+#define NET_WRAPPER_SCAN_WORDS  64   /* 0x1d674 起 sc 在第 39 个字，留余量 */
+
+static int detect_net_syscall(const uint32_t *code, int max_words) {
+    if (!code || max_words < 3) return -1;
+    for (int i = 0; i + 2 < max_words; i++) {
+        /* li r11,imm : opcode 14 / RT=11 / RA=0 */
+        if ((code[i] & 0xFFFF0000u) != 0x39600000u) continue;
+        /* sc 紧随其后，中间最多允许一条参数整形指令。
+         * 4.91 实体是 li r11,N / stw / sc（间隔 1 条），故查 1..2。 */
+        for (int k = 1; k <= 2; k++) {
+            if (code[i + k] == 0x44000002u) {
+                int imm = (int)(code[i] & 0xFFFFu);
+                return imm >= 0x8000 ? imm - 0x10000 : imm;
+            }
+        }
+    }
+    return -1;
+}
+
+/* 打印 "tag=0xNN" 形式的诊断行，避免依赖 snprintf 的格式化开销。 */
+static void trace_addr(const char *tag, uint64_t v) {
+    char m[96];
+    int n = 0;
+    while (*tag && n < 40) m[n++] = *tag++;
+    const char *p = "0x";
+    while (*p) m[n++] = *p++;
+    for (int s = 28; s >= 0; s -= 4) {
+        unsigned nib = (unsigned)((v >> s) & 0xF);
+        m[n++] = nib < 10 ? (char)('0' + nib) : (char)('a' + nib - 10);
+    }
+    m[n] = 0;
+    debug_trace(m);
+}
+
+/*
+ * 阶段 1 开关：/dev_hdd0/tmp/cdinfo_hook_send_only 存在时只装 send hook。
+ *
+ * 分阶段上机的理由：send 只做"识别 CDDB/BIN 请求 + 起 worker"，判错最多
+ * 少一次预取；recv 一旦判错，XMB 那条线程会在 prefetch_wait 里等最多
+ * 12 秒（PREFETCH_MAX_WAIT_MS），表现为可感知的卡顿。所以先用 send-only
+ * 证明"补丁真的装上、XMB 活得很好"，再上 recv。删文件即恢复完整安装。
+ */
+static int hook_send_only = 0;
+
+static int hook_send_only_requested(void) {
+    sysFSStat st;
+
+    return (sysFsStat("/dev_hdd0/tmp/cdinfo_hook_send_only", &st) == 0);
+}
+
+/*
+ * 对照开关：/dev_hdd0/tmp/cdinfo_hook_text_only 存在时跳过 OPD，强制走
+ * .text 序言补丁。用于真机 A/B——同一个包，只删建文件就能换装法，
+ * 不必重编；两种装法的日志分别以 "(vsh .text untouched)" 和 "(text)" 结尾。
+ */
+static int hook_text_only_requested(void) {
+    sysFSStat st;
+
+    return (sysFsStat("/dev_hdd0/tmp/cdinfo_hook_text_only", &st) == 0);
 }
 
 int hook_net_init(void) {
@@ -1156,6 +1886,23 @@ int hook_net_init(void) {
     uint64_t send_toc;
     uint32_t recv_hook_jump[6];
     uint32_t send_hook_jump[6];
+    int prologue_ok;
+    int hook_text_only;
+
+    /* 允许 cleanup 之后重新 init */
+    worker_stop = 0;
+    respawn_pending = 0;
+    worker_running = 0;
+    dns_hook_active = 0;
+    recv_hook_via_opd = 0;
+    send_hook_via_opd = 0;
+    recv_opd = NULL;
+    send_opd = NULL;
+    recv_opd_entry_saved = 0;
+    send_opd_entry_saved = 0;
+    ghbn_hook_via_opd = 0;
+    ghbn_opd = NULL;
+    ghbn_opd_entry_saved = 0;
 
     debug_trace("hook: enter");
 
@@ -1167,8 +1914,91 @@ int hook_net_init(void) {
         return -1;
     }
 
+    /*
+     * 目标自检，两道关：
+     *   1) 体内必须分别是 recvfrom(707) / sendto(710) —— 确认打的是对的功能；
+     *   2) 入口前 6 条必须逐字等于 net_expected_prologue —— static resume stub
+     *      里烧死的就是这 6 条，字节不符就会跳到错位处。
+     * 只读不写；任一条不过就拒装，绝不把 VSH 的无关代码换成跳板。
+     */
+    {
+        int recv_sc = detect_net_syscall((const uint32_t *)original_recv_entry,
+                                         NET_WRAPPER_SCAN_WORDS);
+        int send_sc = detect_net_syscall((const uint32_t *)original_send_entry,
+                                         NET_WRAPPER_SCAN_WORDS);
+        trace_addr("hook: target recv sc=", (uint64_t)(uint32_t)recv_sc);
+        trace_addr("hook: target send sc=", (uint64_t)(uint32_t)send_sc);
+        if (recv_sc != SYS_NET_RECVFROM_4_91 || send_sc != SYS_NET_SENDTO_4_91) {
+            /* 常见原因：非 4.91 固件、或 sys_net 导出被其它 payload 换过 */
+            debug_trace("hook: target self-check FAILED, refuse to patch");
+            original_recv_entry = NULL;
+            original_send_entry = NULL;
+            return -1;
+        }
+        /*
+         * 序言比对只对"回退到 .text 方案"有意义：那条路会把 6 条原指令
+         * 静态重放，字节不符就会跳到错位处。OPD 方案不动代码页，不需要
+         * 这份序言，但保留比对结果作为回退前的闸门。
+         */
+        prologue_ok = (memcmp(original_recv_entry, net_expected_prologue,
+                              sizeof(net_expected_prologue)) == 0 &&
+                       memcmp(original_send_entry, net_expected_prologue,
+                              sizeof(net_expected_prologue)) == 0);
+        if (!prologue_ok) {
+            debug_trace("hook: prologue MISMATCH (text fallback disabled)");
+        }
+        debug_trace("hook: target self-check OK (recv=707 send=710)");
+    }
+
+    /*
+     * 解析 OPD 指针：netRecv_stub 这个 4 字节槽里存的就是导出 OPD 地址。
+     * 再核一遍描述符内容与 resolve 的结果一致，避免被其它 payload 换过。
+     */
+    recv_opd = (uint32_t *)NET_RECV_OPD_ADDR;
+    send_opd = (uint32_t *)NET_SEND_OPD_ADDR;
+    if (!recv_opd || !send_opd ||
+        recv_opd[0] != (uint32_t)(uintptr_t)original_recv_entry ||
+        send_opd[0] != (uint32_t)(uintptr_t)original_send_entry) {
+        debug_trace("hook: OPD self-check FAILED");
+        recv_opd = NULL;
+        send_opd = NULL;
+        original_recv_entry = NULL;
+        original_send_entry = NULL;
+        return -1;
+    }
+    trace_addr("hook: recv opd=", (uint64_t)(uint32_t)(uintptr_t)recv_opd);
+    trace_addr("hook: send opd=", (uint64_t)(uint32_t)(uintptr_t)send_opd);
+
+#ifdef PS3DK_SAFE_MODE
+    /* 安全模式：解析 + 目标自检完成后即返回，不写任何 VSH 内存。
+     * 用于排查 hook 是否导致 XMB 崩溃——若开此模式 XMB 稳定，
+     * 则说明问题在写内存/打补丁阶段，而非插件初始化本身。
+     * 自检只读代码，仍会打日志（recv/send 的 sc 号），可据此判断
+     * 解析出的目标对不对。 */
+    debug_trace("hook: SAFE MODE - skip patching (no memory writes)");
+    return -1;
+#endif
+
+    /*
+     * 阶段 0：先用插件自己的 .text 证明写原语可用。
+     * 卸载回滚依赖同一个原语，没证明之前绝不动 vsh 的代码页。
+     */
+    if (write_primitive_self_test() < 0) {
+        original_recv_entry = NULL;
+        original_send_entry = NULL;
+        return -1;
+    }
+
+    hook_send_only = hook_send_only_requested();
+    if (hook_send_only) {
+        debug_trace("hook: SEND-ONLY mode, recv left untouched");
+    }
+    hook_text_only = hook_text_only_requested();
+    debug_trace(hook_text_only ? "hook: TEXT-ONLY forced (OPD skipped)"
+                               : "hook: OPD preferred");
+
     /* 探针：打印解析出的入口地址与 PID，确认后再启用写内存。
-     * 只观察、不写、不读原指令，避免地址错误导致 XMB 崩溃。 */
+     * 只观察、不写；原指令要到构造 trampoline 时才读。 */
     {
         char m[128];
         int n = 0;
@@ -1214,79 +2044,145 @@ int hook_net_init(void) {
     }
 
     /* ===== Hook recv ===== */
-    debug_trace("hook: stage recv trampoline");
+    debug_trace("hook: stage recv");
 
-    /* 保存recv原始指令 */
+    /* 两种装法共用下面这些前提：
+     *
+     * A) OPD 劫持（首选）：只改描述符 entry，代码页原封不动，调用原函数
+     *    时描述符直接指向 entry，不需要重放序言。
+     * B) .text 序言补丁（回退）：覆盖 entry 起 6 条指令（4.91 为
+     *    stdu r1,-160(r1) / mflr r0 / std r27..r30），这些指令不引用 PC，
+     *    recv_resume 里静态重放语义等价；全 vsh 内也没有 b/bl 落在
+     *    [entry, entry+24) 之内，不会跳进被改字节的中间。
+     *
+     * 两个函数体都依赖 r2（共享助手 0x18aac 开头就是 lwz r9,-28684(r2)），
+     * 所以"调用原函数"必须走函数描述符（&recv_trampoline_descriptor）：
+     * PPC64 ELFv1 的调用序列会 ld r2 from descriptor+8。不要改成裸函数指针。
+     */
+
+    /* 原始指令只用于"回退 .text 方案"时的静态重放与卸载回滚 */
     memcpy(recv_original_instructions, original_recv_entry,
            sizeof(recv_original_instructions));
-    
-    /* 构造recv trampoline */
-    uint32_t recv_trampoline_code[10];
-    uint32_t send_trampoline_code[10];
 
-    memcpy(recv_trampoline_code, recv_original_instructions,
-           sizeof(recv_original_instructions));
-    ppc_load_and_jump(&recv_trampoline_code[6],
-                      (char *)original_recv_entry +
-                      sizeof(recv_original_instructions));
-    if (write_process_memory(recv_trampoline, recv_trampoline_code,
-                             sizeof(recv_trampoline_code)) < 0) {
+    if (hook_send_only) {
+        /* 没装 recv：相关状态必须一起清掉，否则 status/cleanup 会以为装着 */
         original_recv_entry = NULL;
-        original_send_entry = NULL;
-        return -1;
-    }
-    recv_trampoline_descriptor.entry = (uint64_t)recv_trampoline;
-    recv_trampoline_descriptor.toc = recv_toc;
-    recv_trampoline_descriptor.environment = 0;
-    
-    /* 修改recv开头跳转到hooked_recv —— 写 vsh text，最高危 */
-    debug_trace("hook: stage recv entry patch (vsh text)");
-    ppc_load_toc_and_jump(recv_hook_jump,
-                          (void *)(uintptr_t)hooked_recv_descriptor->entry,
-                          hooked_recv_descriptor->toc);
-    if (write_process_memory(original_recv_entry, recv_hook_jump,
-                             sizeof(recv_hook_jump)) < 0) {
-        original_recv_entry = NULL;
-        original_send_entry = NULL;
-        return -1;
+        recv_trampoline_descriptor.entry = 0;
+        recv_trampoline_descriptor.toc = 0;
+        recv_resume_target = 0;
+        recv_hook_via_opd = 0;
+    } else {
+        ppc_load_toc_and_jump(recv_hook_jump,
+                              (void *)(uintptr_t)hooked_recv_descriptor->entry,
+                              hooked_recv_descriptor->toc);
+
+        /*
+         * 方案 A（首选）：OPD 劫持。
+         * 先把"调用原函数"的描述符指向真实入口（代码页没动，直接跳），
+         * 再改 OPD entry —— 顺序不能反，否则另一线程可能在描述符还是
+         * resume/空的时候进 hooked_recv。
+         */
+        recv_trampoline_descriptor.entry = (uint64_t)(uintptr_t)original_recv_entry;
+        recv_trampoline_descriptor.toc = recv_toc;
+        recv_trampoline_descriptor.environment = 0;
+        recv_resume_target = 0;
+        __asm__ __volatile__("sync" : : : "memory");
+
+        /* 静态 OPD 桩的数据：目标入口与插件 TOC。必须在改 OPD 之前写好。 */
+        opd_recv_target = (uint32_t)(uintptr_t)hooked_recv_descriptor->entry;
+        opd_recv_toc    = (uint32_t)hooked_recv_descriptor->toc;
+        __asm__ __volatile__("sync" : : : "memory");
+
+        if (!hook_text_only &&
+            patch_opd_entry(recv_opd, (uint32_t)(uintptr_t)opd_jump_recv,
+                            &recv_opd_entry_saved) == 0) {
+            recv_hook_via_opd = 1;
+            debug_trace("hook: recv via OPD (vsh .text untouched)");
+        } else {
+            /* 方案 B：回退 .text 序言补丁（需要序言逐字匹配） */
+            if (!prologue_ok) {
+                debug_trace("hook: OPD write failed and no text fallback");
+                original_recv_entry = NULL;
+                original_send_entry = NULL;
+                return -1;
+            }
+            debug_trace("hook: OPD write failed, fallback to .text prologue");
+            recv_resume_target = (uint32_t)(uintptr_t)original_recv_entry +
+                                 (uint32_t)sizeof(recv_original_instructions);
+            recv_trampoline_descriptor.entry = (uint64_t)(uintptr_t)recv_resume;
+            recv_trampoline_descriptor.toc = recv_toc;
+            __asm__ __volatile__("sync" : : : "memory");
+            if (patch_entry_code(original_recv_entry, recv_hook_jump,
+                                 recv_original_instructions) < 0) {
+                original_recv_entry = NULL;
+                original_send_entry = NULL;
+                return -1;
+            }
+            debug_trace("hook: recv entry patched (text)");
+        }
     }
 
     /* ===== Hook send ===== */
     debug_trace("hook: stage send");
 
-    /* 保存send原始指令 */
     memcpy(send_original_instructions, original_send_entry,
            sizeof(send_original_instructions));
-    
-    /* 构造send trampoline */
-    memcpy(send_trampoline_code, send_original_instructions,
-           sizeof(send_original_instructions));
-    ppc_load_and_jump(&send_trampoline_code[6],
-                      (char *)original_send_entry +
-                      sizeof(send_original_instructions));
-    if (write_process_memory(send_trampoline, send_trampoline_code,
-                             sizeof(send_trampoline_code)) < 0) {
-        write_process_memory(original_recv_entry, recv_original_instructions,
-                             sizeof(recv_original_instructions));
-        original_recv_entry = NULL;
-        original_send_entry = NULL;
-        return -1;
-    }
-    send_trampoline_descriptor.entry = (uint64_t)send_trampoline;
-    send_trampoline_descriptor.toc = send_toc;
-    send_trampoline_descriptor.environment = 0;
-    
-    /* 修改send开头跳转到hooked_send */
     ppc_load_toc_and_jump(send_hook_jump,
                           (void *)(uintptr_t)hooked_send_descriptor->entry,
                           hooked_send_descriptor->toc);
-    if (write_process_memory(original_send_entry, send_hook_jump,
-                             sizeof(send_hook_jump)) < 0) {
-        write_process_memory(original_recv_entry, recv_original_instructions,
-                             sizeof(recv_original_instructions));
-        original_recv_entry = NULL;
-        original_send_entry = NULL;
-        return -1;
+
+    /* 与 recv 同样的策略：先 OPD，失败再回退 .text */
+    send_trampoline_descriptor.entry = (uint64_t)(uintptr_t)original_send_entry;
+    send_trampoline_descriptor.toc = send_toc;
+    send_trampoline_descriptor.environment = 0;
+    send_resume_target = 0;
+    __asm__ __volatile__("sync" : : : "memory");
+
+    opd_send_target = (uint32_t)(uintptr_t)hooked_send_descriptor->entry;
+    opd_send_toc    = (uint32_t)(uintptr_t)hooked_send_descriptor->toc;
+    __asm__ __volatile__("sync" : : : "memory");
+
+    if (!hook_text_only &&
+        patch_opd_entry(send_opd, (uint32_t)(uintptr_t)opd_jump_send,
+                        &send_opd_entry_saved) == 0) {
+        send_hook_via_opd = 1;
+        debug_trace("hook: send via OPD (vsh .text untouched)");
+    } else {
+        int send_text_ok = 0;
+        if (prologue_ok) {
+            debug_trace("hook: OPD send write failed, fallback to .text");
+            send_resume_target = (uint32_t)(uintptr_t)original_send_entry +
+                                 (uint32_t)sizeof(send_original_instructions);
+            send_trampoline_descriptor.entry = (uint64_t)(uintptr_t)send_resume;
+            send_trampoline_descriptor.toc = send_toc;
+            __asm__ __volatile__("sync" : : : "memory");
+            send_text_ok = (patch_entry_code(original_send_entry, send_hook_jump,
+                                             send_original_instructions) == 0);
+        }
+        if (!send_text_ok) {
+            /* 回滚已装上的 recv（按它实际使用的方式还原），并把两侧
+             * trampoline 状态一并还原，不要留下半装状态 */
+            if (original_recv_entry) {
+                if (recv_hook_via_opd) {
+                    (void)patch_opd_entry(recv_opd, recv_opd_entry_saved, NULL);
+                    recv_hook_via_opd = 0;
+                } else {
+                    (void)patch_entry_code(original_recv_entry,
+                                           recv_original_instructions, NULL);
+                }
+            }
+            original_recv_entry = NULL;
+            original_send_entry = NULL;
+            recv_trampoline_descriptor.entry = 0;
+            recv_trampoline_descriptor.toc = 0;
+            send_trampoline_descriptor.entry = 0;
+            send_trampoline_descriptor.toc = 0;
+            recv_resume_target = 0;
+            send_resume_target = 0;
+            debug_trace("hook: send patch FAILED, recv rolled back");
+            return -1;
+        }
+        debug_trace("hook: send entry patched (text)");
     }
 
     /* ===== Hook gethostbyname（DNS 重定向，封面链路必需；失败可降级） ===== */
@@ -1296,37 +2192,88 @@ int hook_net_init(void) {
         uint64_t ghbn_toc;
         uint32_t ghbn_hook_jump[6];
         uint32_t ghbn_trampoline_code[10];
+        int ghbn_ok = 0;
 
         dns_redirect_hostent_init();
 
         if (resolve_net_export(netGetHostByName_stub,
                                &original_ghbn_entry, &ghbn_toc) == 0 &&
             (hooked_ghbn_descriptor->entry >> 32) == 0 &&
-            (hooked_ghbn_descriptor->toc >> 32) == 0) {
-            memcpy(ghbn_original_instructions, original_ghbn_entry,
-                   sizeof(ghbn_original_instructions));
-            memcpy(ghbn_trampoline_code, ghbn_original_instructions,
-                   sizeof(ghbn_original_instructions));
-            ppc_load_and_jump(&ghbn_trampoline_code[6],
-                              (char *)original_ghbn_entry +
-                              sizeof(ghbn_original_instructions));
-            if (write_process_memory(ghbn_trampoline, ghbn_trampoline_code,
-                                     sizeof(ghbn_trampoline_code)) == 0) {
-                ghbn_trampoline_descriptor.entry =
-                    (uint64_t)ghbn_trampoline;
-                ghbn_trampoline_descriptor.toc = ghbn_toc;
-                ghbn_trampoline_descriptor.environment = 0;
+            (hooked_ghbn_descriptor->toc >> 32) == 0 &&
+            ((uintptr_t)original_ghbn_entry & 3) == 0) {
+            ghbn_opd = (uint32_t *)NET_GHBN_OPD_ADDR;
 
-                ppc_load_toc_and_jump(ghbn_hook_jump,
-                                      (void *)(uintptr_t)hooked_ghbn_descriptor->entry,
-                                      hooked_ghbn_descriptor->toc);
-                if (write_process_memory(original_ghbn_entry, ghbn_hook_jump,
-                                         sizeof(ghbn_hook_jump)) == 0) {
-                    dns_hook_active = 1;
-                    debug_log(DEBUG_LEVEL_INFO, "DNS hook installed");
+            ppc_load_toc_and_jump(ghbn_hook_jump,
+                                  (void *)(uintptr_t)hooked_ghbn_descriptor->entry,
+                                  hooked_ghbn_descriptor->toc);
+
+            /* 同 recv/send：描述符先指向真实入口，再改 OPD */
+            ghbn_trampoline_descriptor.entry =
+                (uint64_t)(uintptr_t)original_ghbn_entry;
+            ghbn_trampoline_descriptor.toc = ghbn_toc;
+            ghbn_trampoline_descriptor.environment = 0;
+            __asm__ __volatile__("sync" : : : "memory");
+
+            /* 静态 OPD 桩的数据：目标入口与插件 TOC */
+            opd_ghbn_target = (uint32_t)(uintptr_t)hooked_ghbn_descriptor->entry;
+            opd_ghbn_toc    = (uint32_t)hooked_ghbn_descriptor->toc;
+            __asm__ __volatile__("sync" : : : "memory");
+
+            if (!hook_text_only && ghbn_opd &&
+                ghbn_opd[0] == (uint32_t)(uintptr_t)original_ghbn_entry &&
+                patch_opd_entry(ghbn_opd, (uint32_t)(uintptr_t)opd_jump_ghbn,
+                                &ghbn_opd_entry_saved) == 0) {
+                ghbn_hook_via_opd = 1;
+                ghbn_ok = 1;
+                debug_trace("hook: ghbn via OPD (vsh .text untouched)");
+            } else if (ghbn_prologue_replayable(
+                           (const uint32_t *)original_ghbn_entry)) {
+                /*
+                 * 回退：目标不是 syscall 包装、序言只能在运行时读，
+                 * 把 6 条原指令搬到插件自己的 .text（AX）跳板区再重放。
+                 */
+                memcpy(ghbn_original_instructions, original_ghbn_entry,
+                       sizeof(ghbn_original_instructions));
+                memcpy(ghbn_trampoline_code, ghbn_original_instructions,
+                       sizeof(ghbn_original_instructions));
+                ppc_load_and_jump(&ghbn_trampoline_code[6],
+                                  (char *)original_ghbn_entry +
+                                  sizeof(ghbn_original_instructions));
+                if (write_process_memory(ghbn_trampoline_area,
+                                         ghbn_trampoline_code,
+                                         sizeof(ghbn_trampoline_code)) == 0) {
+                    ghbn_trampoline_ptr = ghbn_trampoline_area;
+                    ghbn_trampoline_descriptor.entry =
+                        (uint64_t)(uintptr_t)ghbn_trampoline_ptr;
+                    ghbn_trampoline_descriptor.toc = ghbn_toc;
+                    __asm__ __volatile__("sync" : : : "memory");
+                    if (patch_entry_code(original_ghbn_entry, ghbn_hook_jump,
+                                         ghbn_original_instructions) == 0) {
+                        ghbn_ok = 1;
+                        debug_trace("hook: ghbn entry patched (text)");
+                    }
                 } else {
-                    original_ghbn_entry = NULL;
+                    debug_trace("hook: ghbn trampoline write FAILED");
                 }
+            } else {
+                /* 序言不可重放：把 6 个字打出来，方便对照真机 dump。
+                 * 拒装只降级封面链路，不影响 CD 信息本体。 */
+                const uint32_t *w = (const uint32_t *)original_ghbn_entry;
+                char m[160];
+                int n = 0;
+                const char *pre = "ghbn prologue refuse: ";
+                while (*pre >= ' ' && *pre <= '~') m[n++] = *pre++;
+                for (int i = 0; i < 6 && n < 140; i++) {
+                    n += hex_u32(&m[n], w[i]);
+                    m[n++] = ' ';
+                }
+                m[n] = 0;
+                debug_trace(m);
+            }
+
+            if (ghbn_ok) {
+                dns_hook_active = 1;
+                debug_log(DEBUG_LEVEL_INFO, "DNS hook installed");
             } else {
                 original_ghbn_entry = NULL;
             }
@@ -1345,38 +2292,92 @@ int hook_net_init(void) {
  * 卸载hook
  */
 void hook_net_cleanup(void) {
-    if (original_recv_entry) {
-        /* 恢复recv */
-        write_process_memory(original_recv_entry, recv_original_instructions,
-                             sizeof(recv_original_instructions));
-        original_recv_entry = NULL;
+    /*
+     * 卸载必须和安装严格反序：ghbn -> send -> recv。
+     * 反过来（先摘 recv）会让仍在跑的 send hook 在 recv 已恢复后
+     * 还能触发一次预取，产生一个没有读者、只往共享缓冲里写的 worker。
+     */
+
+    /* 1. 先让 worker 收手，再动代码和状态 */
+    worker_stop = 1;
+    respawn_pending = 0;
+    for (int waited = 0; worker_running && waited < 3000; waited += 20) {
+        lv2syscall1(141, 20 * 1000);   /* sys_timer_usleep */
     }
-    
+    if (worker_running) {
+        /* 卡在 DNS/TLS/HTTP 里超时时间内出不来：这里无法强杀，
+         * 只能记录。模块卸载由 loader 负责，调用方应避免在这种情况下卸载。 */
+        debug_log(DEBUG_LEVEL_ERROR,
+                  "Cleanup: prefetch worker still running, unload unsafe");
+    }
+    worker_running = 0;
+
+    /* 2. 恢复 gethostbyname（按实际装法：OPD 写回原 entry，或写回原指令） */
+    if (original_ghbn_entry) {
+        if (ghbn_hook_via_opd) {
+            (void)patch_opd_entry(ghbn_opd, ghbn_opd_entry_saved, NULL);
+        } else {
+            (void)patch_entry_code(original_ghbn_entry,
+                                   ghbn_original_instructions, NULL);
+        }
+        ghbn_hook_via_opd = 0;
+        original_ghbn_entry = NULL;
+    }
+    ghbn_opd = NULL;
+    ghbn_opd_entry_saved = 0;
+    dns_hook_active = 0;
+    ghbn_trampoline_ptr = NULL;
+    ghbn_trampoline_descriptor.entry = 0;
+    ghbn_trampoline_descriptor.toc = 0;
+    ghbn_trampoline_descriptor.environment = 0;
+
+    /* 3. 恢复 send */
     if (original_send_entry) {
-        /* 恢复send */
-        write_process_memory(original_send_entry, send_original_instructions,
-                             sizeof(send_original_instructions));
+        if (send_hook_via_opd) {
+            (void)patch_opd_entry(send_opd, send_opd_entry_saved, NULL);
+        } else {
+            (void)patch_entry_code(original_send_entry, send_original_instructions, NULL);
+        }
+        send_hook_via_opd = 0;
         original_send_entry = NULL;
     }
 
-    if (original_ghbn_entry) {
-        /* 恢复gethostbyname */
-        write_process_memory(original_ghbn_entry, ghbn_original_instructions,
-                             sizeof(ghbn_original_instructions));
-        original_ghbn_entry = NULL;
+    /* 4. 恢复 recv */
+    if (original_recv_entry) {
+        if (recv_hook_via_opd) {
+            (void)patch_opd_entry(recv_opd, recv_opd_entry_saved, NULL);
+        } else {
+            (void)patch_entry_code(original_recv_entry, recv_original_instructions, NULL);
+        }
+        recv_hook_via_opd = 0;
+        original_recv_entry = NULL;
     }
-    dns_hook_active = 0;
+    recv_opd = NULL;
+    send_opd = NULL;
+    recv_opd_entry_saved = 0;
+    send_opd_entry_saved = 0;
+    recv_trampoline_descriptor.entry = 0;
+    recv_trampoline_descriptor.toc = 0;
+    send_trampoline_descriptor.entry = 0;
+    send_trampoline_descriptor.toc = 0;
+    recv_resume_target = 0;
+    send_resume_target = 0;
 
+    disc_state_lock();
     discid_loaded = 0;
     current_cddb_socket = -1;
     memset(current_discid, 0, sizeof(current_discid));
     memset(current_toc, 0, sizeof(current_toc));
+    disc_state_unlock();
 
     /* AMG 封面链路状态复位 */
     amg_phase = AMG_PHASE_IDLE;
     amg_resp_len = 0;
     amg_resp_off = 0;
     __sync_lock_test_and_set(&amg_stream_fd, -1);
+    cddb_resp_len = 0;
+    cddb_resp_off = 0;
+    cddb_resp_sock = -1;
     for (int i = 0; i < AMG_FD_MAX; i++) {
         amg_fd_state[i].pending = 0;
         amg_fd_state[i].pending_us = 0;
