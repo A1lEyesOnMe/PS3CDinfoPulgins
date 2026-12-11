@@ -46,3 +46,20 @@ uint32_t toc_calc_discid(const CdromToc *toc);
  * 例如："a50d4a0c"
  */
 void toc_discid_str(const CdromToc *toc, char out[9]);
+
+/*
+ * 计算 MusicBrainz DiscID（对标 musicbrainz.org/doc/Disc_ID_Calculation）。
+ *
+ * 与上面的 FreeDB discid 是两套不同的东西：
+ *   - toc_calc_discid 给的是 32 位 FreeDB id，用于本插件内部缓存 key；
+ *   - 本函数给的是 28 字符 MusicBrainz DiscID，才是 MusicBrainz API
+ *     /ws/2/discid/<id> 认识的格式（8 位 hex 会被 API 回 "Invalid discid"）。
+ *
+ * 算法：把 first、last、leadout、99 个帧偏移（缺的补 0）逐项转成大写 hex
+ * ASCII（%02X / %08X）拼成串 → SHA-1 → MusicBrainz 变体 Base64
+ * （字母表把 +/ 换成 ._，padding 用 '-'，结果恰好 28 字符无 padding）。
+ *
+ * out 必须至少 29 字节（28 字符 + '\0'）。返回写入长度（29），失败返回 -1。
+ * 自包含实现（内置 mini SHA-1），HOST_TEST 下同样可用，不依赖 PolarSSL。
+ */
+int toc_mb_discid(const CdromToc *toc, char out[29]);

@@ -44,3 +44,7 @@ int amg_mem_selftest(void);
  * 成功返回 0 并回填 base/filesz；未加载返回 -1。
  */
 int amg_patch_locate(uint32_t *base, uint32_t *size);
+/* r44：只读检查补丁状态（不写内存）。返回 AMG_MODULE_NOT_LOADED / 0 不完整 / 1 已打全。 */
+int amg_patch_state(uint16_t port, uint32_t *out_base,
+                    int *port_ok, int *host_ok);
+/* r46：只读列出段 0 里所有端口常量，用来判断补丁面是否覆盖完整。 */

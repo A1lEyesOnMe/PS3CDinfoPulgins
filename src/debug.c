@@ -1,17 +1,20 @@
+#ifndef HOST_TEST
+#include "official_compat.h"
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
 #include <stdint.h>
-#include "ps3dk_compat.h"   /* PS3DK 原生 API 映射：sysFs* -> sysLv2Fs* 等 */
+     /* SYS_O_* / sysFSStat */
+      /* sysLv2Fs* */
 #include <sys/prx.h>
-#include <lv2/systime.h>    /* sysGetSystemTime */
+    /* sysGetSystemTime */
 #include "debug.h"
 
 /*
  * 日志基础设施：/dev_hdd0/tmp/cd_plugin_debug.log 记录运行时行为，
  * 是真机排错与社区问题反馈的主要信息来源。调用点分布在
  * hook_net.c / main.c。调用者由用户决定是否开启屏幕通知（见下），
- * 未开启时 debug_notify 的内容仍写入日志。
  */
 
 /*
@@ -37,13 +40,7 @@
  * /dev_flash/vsh/etc/version.txt 报告 4.91 / 4.92 / 4.93 时才启用
  * （debug_write_env_header 里置位）；其他固件仅写日志、不弹通知。
  */
-static struct {
-    uint64_t entry;
-    uint64_t toc;
-    uint64_t env;
-} vsh_notify_desc = { 0x1496C8, 0x6F5558, 0 };
 
-typedef int (*vsh_notify_t)(const char *text);
 
 /* ------------------------------------------------------------------ */
 /* 轻量 printf 格式化：不依赖 newlib stdio。
@@ -61,7 +58,13 @@ static void mini_num(char *dst, size_t cap, size_t *len, uint64_t v, int base, i
     int n = 0;
     static const char *digits = "0123456789abcdef";
     do { tmp[n++] = digits[v % (uint64_t)base]; v /= (uint64_t)base; } while (v);
-    while (n < pad && *len + 1 < cap) dst[(*len)++] = '0';
+    /*
+     * 补零必须用独立的下标 i 推进：n 是"已生成的位数"，后面还要靠它
+     * 倒序取 tmp。原先这里写成 while (n < pad) 却只累加 *len、不动 n，
+     * 于是只要 pad > 位数就永远 1 < pad，一路补零把整个缓冲写满，
+     * 数字连同后续内容一起被吃掉（%03llu 实测输出 255 个 '0'）。
+     */
+    for (int i = n; i < pad && *len + 1 < cap; i++) dst[(*len)++] = '0';
     while (n > 0 && *len + 1 < cap) dst[(*len)++] = tmp[--n];
     dst[*len] = 0;
 }
@@ -87,8 +90,11 @@ static void mini_vformat(char *out, size_t cap, const char *fmt, va_list ap) {
         }
         case 'd': {
             int v = va_arg(ap, int);
-            if (v < 0 && len + 1 < cap) { out[len++] = '-'; v = -v; }
-            mini_num(out, cap, &len, (uint64_t)v, 10, pad);
+            /* 负数取绝对值要放大到 64 位：-INT_MIN 仍是 INT_MIN，
+             * 实测 %d 收到 INT_MIN 会打成 -18446744071562067968。 */
+            uint64_t mag = (v < 0) ? (uint64_t)(-(int64_t)v) : (uint64_t)v;
+            if (v < 0 && len + 1 < cap) out[len++] = '-';
+            mini_num(out, cap, &len, mag, 10, pad);
             break;
         }
         case 'u':
@@ -101,7 +107,25 @@ static void mini_vformat(char *out, size_t cap, const char *fmt, va_list ap) {
                      is_long ? va_arg(ap, uint64_t) : (uint64_t)va_arg(ap, unsigned int),
                      16, pad);
             break;
+        /*
+         * %p 显式支持：默认分支只吐一个字符、不消费参数，一旦有人写
+         * "%p %s" 后面的 %s 就会把指针当字符串解引用（实测 SIGSEGV）。
+         * 指针宽度在本平台固定 64 位，按十六进制打出即可。
+         */
+        case 'p':
+            mini_append(out, cap, &len, "0x", 2);
+            mini_num(out, cap, &len, (uint64_t)(uintptr_t)va_arg(ap, void *), 16, 0);
+            break;
+        /*
+         * %% 必须单独处理：默认分支现在会原样吐回 "%+字符"，若不拦下来，
+         * "100%%" 会打成 "100%%" 而不是 printf 语义的 "100%"。
+         */
+        case '%':
+            if (len + 1 < cap) out[len++] = '%';
+            break;
         default:
+            /* 未知格式符：吐字符本身并原样保留 '%'，参数是否错位由调用方负责 */
+            if (len + 1 < cap) out[len++] = '%';
             if (len + 1 < cap) out[len++] = c;
             break;
         }
@@ -109,8 +133,20 @@ static void mini_vformat(char *out, size_t cap, const char *fmt, va_list ap) {
     out[len] = 0;
 }
 
+/*
+ * 缓冲模式（2026-12-06 M6 第三轮定案；r17 扩展到 debug_trace）：
+ * 缓存刷新期间 VSH 会再发 sdkrequest 并持 FS 锁同步等响应，任何直写
+ * 日志的 sysLv2FsOpen 都与它互等 → 整机挂（r15/r16 两轮实证死在
+ * mb_http_get 入口的 flush fsOpen）。开启后 debug_log/debug_trace 只把
+ * 行拼进内存，debug_buffer_flush 一次性落盘。32KB：mb 链路日志 +
+ * 冷却/查询期 drain 的 req dump（每条 sdkrequest ~1.6KB）都装得下。
+ */
+static int  dbg_buf_mode = 0;
+static char dbg_buf[8192];
+static int  dbg_buf_len  = 0;
+
 /* ------------------------------------------------------------------ */
-/* 原生追踪探针：直接用 sysLv2FsWrite 写 cd_plugin.log，不依赖 debug 状态，
+/* 原生追踪探针：直接用 sysLv2FsWrite 写 cd_plugin_debug.log，不依赖 debug 状态，
  * 也不引用 VSH 内部函数。用于定位 VSH 裸线程环境下的阻塞点。           */
 /* ------------------------------------------------------------------ */
 void debug_trace(const char *msg) {
@@ -121,7 +157,15 @@ void debug_trace(const char *msg) {
     if (n > sizeof(line) - 2) n = sizeof(line) - 2;
     memcpy(line, msg, n);
     line[n] = '\n';
-    if (sysLv2FsOpen("/dev_hdd0/tmp/cd_plugin.log",
+    if (dbg_buf_mode) {
+        /* r17：刷新窗口内 trace 也不碰 FS（见上注） */
+        if (dbg_buf_len + (int)n + 1 < (int)sizeof dbg_buf) {
+            memcpy(dbg_buf + dbg_buf_len, line, n + 1);
+            dbg_buf_len += (int)n + 1;
+        }
+        return;
+    }
+    if (sysLv2FsOpen("/dev_hdd0/tmp/cd_plugin_debug.log",
                      SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
                      &fd, 0666, NULL, 0) == 0) {
         sysLv2FsWrite(fd, line, n + 1, &written);
@@ -133,12 +177,9 @@ void debug_trace(const char *msg) {
 static int debug_level = DEBUG_LEVEL_INFO;
 static int debug_initialized = 0;
 /* 仅当固件版本与硬编码 OPD 匹配时才允许调用 VSH notify（见文件头注释） */
-static int vsh_notify_enabled = 0;
-/* notify 并发互斥（debug_notify 的 CAS 认领位） */
-static int notify_busy = 0;
 
 /* 插件版本（环境摘要头用，随发布更新） */
-#define PLUGIN_VERSION "0.0.13"
+#define PLUGIN_VERSION "0.0.4"
 
 /*
  * 环境摘要头：每次插件启动写一次。社区反馈兼容性问题时，这份摘要
@@ -155,7 +196,6 @@ static void debug_write_env_header(void) {
      * 因此在 VSH 插件模式下：固件探测与屏幕通知一律禁用，只保留日志。
      * 固件/机型信息改由用户在问题报告里注明即可，不影响核心功能。
      */
-    vsh_notify_enabled = 0;
 
     debug_log(DEBUG_LEVEL_INFO,
               "=== env: plugin=%s, notify=disabled (VSH safe), level=%s ===",
@@ -173,7 +213,7 @@ static void debug_write_env_header(void) {
  */
 static int debug_verbose_requested(void) {
     sysFSStat st;
-    return (sysFsStat("/dev_hdd0/tmp/cd_plugin_verbose.txt", &st) == 0);
+    return (sysLv2FsStat("/dev_hdd0/tmp/cd_plugin_verbose.txt", &st) == 0);
 }
 
 void debug_init(int level) {
@@ -188,14 +228,14 @@ void debug_init(int level) {
 
     /* 写一条初始化日志 */
     sysFSStat st;
-    if (sysFsStat("/dev_hdd0/tmp", &st) == 0) {
+    if (sysLv2FsStat("/dev_hdd0/tmp", &st) == 0) {
         int fd;
-        if (sysFsOpen("/dev_hdd0/tmp/cd_plugin_debug.log",
-                      SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND, &fd, NULL, 0) == 0) {
+        if (sysLv2FsOpen("/dev_hdd0/tmp/cd_plugin_debug.log",
+                      SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND, &fd, 0666, NULL, 0) == 0) {
             const char *msg = "[DEBUG] Debug system initialized\n";
             uint64_t written;
-            sysFsWrite(fd, msg, strlen(msg), &written);
-            sysFsClose(fd);
+            sysLv2FsWrite(fd, msg, strlen(msg), &written);
+            sysLv2FsClose(fd);
         }
     }
 
@@ -204,7 +244,7 @@ void debug_init(int level) {
     debug_trace("debug_init: after env header");
 
     if (debug_level >= DEBUG_LEVEL_INFO) {
-        debug_notify("CD Info Plugin %s ready", PLUGIN_VERSION);
+        debug_log(DEBUG_LEVEL_INFO, "CD Info Plugin %s ready", PLUGIN_VERSION);
     }
     debug_trace("debug_init: done");
 }
@@ -217,38 +257,27 @@ void debug_set_level(int level) {
     debug_level = level;
 }
 
-void debug_notify(const char *format, ...) {
-    if (!debug_initialized || debug_level == DEBUG_LEVEL_NONE) return;
 
-    char text[256];
-    va_list args;
-    va_start(args, format);
-    mini_vformat(text, sizeof(text), format, args);
-    va_end(args);
-
-    /* XMB 屏幕通知（单参数 notify 包装，OPD 见文件头注释）。
-     * 固件版本不匹配时只写日志，绝不跳硬编码地址。
-     * 通知会被 send/recv hook 线程与 worker 线程并发触发，而 VSH 的
-     * element 系统（包装函数内部）线程安全性未知——同一时刻只放行一个
-     * 调用，并发者跳过屏幕通知、仅写日志，避免撞坏 XMB。 */
-    if (vsh_notify_enabled &&
-        __sync_bool_compare_and_swap(&notify_busy, 0, 1)) {
-        ((vsh_notify_t)(uintptr_t)&vsh_notify_desc)(text);
-        notify_busy = 0;
-    }
-
-    /* 屏幕通知的同时写进日志，保证排错信息不丢 */
-    debug_log(DEBUG_LEVEL_INFO, "NOTIFY: %s", text);
+/* debug_buffer_begin/flush：缓冲状态变量定义在 debug_trace 上方（r17）。 */
+void debug_buffer_begin(void) {
+    dbg_buf_len  = 0;
+    dbg_buf_mode = 1;
 }
 
-void debug_notify_icon(const char *text, int icon_type) {
-    if (!debug_initialized || debug_level == DEBUG_LEVEL_NONE) return;
+void debug_buffer_flush(void) {
+    dbg_buf_mode = 0;
+    if (dbg_buf_len <= 0) return;
 
-    /* 图标类型影响通知的外观 */
-    /* 0=信息 1=警示 2=好友 等 */
-    (void)icon_type;  /* 留待后续实现 */
-
-    debug_notify("%s", text);
+    int fd;
+    if (sysLv2FsOpen("/dev_hdd0/tmp/cd_plugin_debug.log",
+                     SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
+                     &fd, 0666, NULL, 0) == 0) {
+        uint64_t written = 0;
+        sysLv2FsWrite(fd, dbg_buf, (size_t)dbg_buf_len, &written);
+        sysLv2FsFsync(fd);
+        sysLv2FsClose(fd);
+    }
+    dbg_buf_len = 0;
 }
 
 void debug_log(int level, const char *format, ...) {
@@ -256,25 +285,37 @@ void debug_log(int level, const char *format, ...) {
 
     /* 99 轨 TOC 串约 700 字节，留足余量。用 mini 格式化器避免 newlib stdio
      * 的锁（VSH 裸线程无 TLS 会在 vsnprintf 死锁）。 */
-    char text[1024];
+    /* static（第七轮栈审计）：本帧 2384B 会叠加在任何调用者深度上；
+     * loader 建 worker 后不再调 debug_log（只剩 probe_log+syscall41），
+     * 运行期唯一调用方是 worker 单线程。 */
+    static char text[1024];
     va_list args;
     va_start(args, format);
     mini_vformat(text, sizeof(text), format, args);
     va_end(args);
 
+    static char log_line[1200];
+    size_t len = 0;
+    const char *level_str = (level == DEBUG_LEVEL_ERROR) ? "ERROR" :
+                           (level == DEBUG_LEVEL_INFO) ? "INFO" : "VERBOSE";
+    mini_append(log_line, sizeof(log_line), &len, "[", 1);
+    mini_append(log_line, sizeof(log_line), &len, level_str, strlen(level_str));
+    mini_append(log_line, sizeof(log_line), &len, "] ", 2);
+    mini_append(log_line, sizeof(log_line), &len, text, strlen(text));
+    mini_append(log_line, sizeof(log_line), &len, "\n", 1);
+
+    if (dbg_buf_mode) {
+        if (dbg_buf_len + (int)len < (int)sizeof dbg_buf) {
+            memcpy(dbg_buf + dbg_buf_len, log_line, len);
+            dbg_buf_len += (int)len;
+        }
+        return;
+    }
+
     int fd;
     if (sysLv2FsOpen("/dev_hdd0/tmp/cd_plugin_debug.log",
                      SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND,
                      &fd, 0666, NULL, 0) == 0) {
-        char log_line[1200];
-        size_t len = 0;
-        const char *level_str = (level == DEBUG_LEVEL_ERROR) ? "ERROR" :
-                               (level == DEBUG_LEVEL_INFO) ? "INFO" : "VERBOSE";
-        mini_append(log_line, sizeof(log_line), &len, "[", 1);
-        mini_append(log_line, sizeof(log_line), &len, level_str, strlen(level_str));
-        mini_append(log_line, sizeof(log_line), &len, "] ", 2);
-        mini_append(log_line, sizeof(log_line), &len, text, strlen(text));
-        mini_append(log_line, sizeof(log_line), &len, "\n", 1);
         uint64_t written = 0;
         sysLv2FsWrite(fd, log_line, len, &written);
         sysLv2FsFsync(fd);

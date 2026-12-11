@@ -1,27 +1,44 @@
 #ifdef HOST_TEST
 /* 宿主机测试需要 POSIX 接口（clock_gettime / usleep），glibc 在 -std=c99
- * 下默认隐藏，这里显式打开；必须在任何系统头之前定义。 */
+ * 下默认隐藏；usleep 在 POSIX.1-2008 里已算过时项，只开 _POSIX_C_SOURCE
+ * 不够，还要 _DEFAULT_SOURCE 才会声明。必须在任何系统头之前定义。 */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #endif
 
+#ifndef HOST_TEST
+#include "official_compat.h"
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <ctype.h>
 
-/* PSL1GHT 的 syscall 宏在严格 C99 下使用 GNU asm 拼写——必须在所有 include 之前 */
+/* lv2syscall 宏在严格 C99 下使用 GNU asm 拼写——必须在所有 include 之前 */
 #if !defined(HOST_TEST) && defined(__STRICT_ANSI__)
 #define asm __asm__
 #endif
 
 #ifdef HOST_TEST
 /*
- * 宿主机测试：不依赖 PSL1GHT / PolarSSL。时间与睡眠用 POSIX 替代，
+ * 宿主机测试：不依赖 PS3 头与 PolarSSL。时间与睡眠用 POSIX 替代，
  * HTTP 传输由测试进程提供（mb_host_http_get），其余解析逻辑原样复用。
  */
+#ifdef _WIN32
+#include <windows.h>
+static uint64_t host_now_us(void) {
+    LARGE_INTEGER ticks, frequency;
+    QueryPerformanceCounter(&ticks);
+    QueryPerformanceFrequency(&frequency);
+    return (uint64_t)(ticks.QuadPart / frequency.QuadPart) * 1000000ULL
+         + (uint64_t)(ticks.QuadPart % frequency.QuadPart) * 1000000ULL / (uint64_t)frequency.QuadPart;
+}
+#else
 #include <time.h>
 #include <unistd.h>
 
@@ -30,63 +47,49 @@ static uint64_t host_now_us(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
+#endif
 #define sysGetSystemTime() host_now_us()
 #else
-#include "ps3dk_compat.h"   /* PS3DK 原生 API 映射 */
-#include <polarssl/net.h>
-#include <polarssl/ssl.h>
-#include <polarssl/ctr_drbg.h>
-#include <net/net.h>
-#include <net/poll.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <netdb.h>
-#include <errno.h>
-#include <sysmodule/sysmodule.h>
-#include <lv2/systime.h>
-#include <lv2/system.h>
-#include <lv2/sysfs.h>
-#include <ppu-lv2.h>
+     /* SYS_O_* */
+      /* sysLv2Fs* */
+#include <sys/select.h>    /* select 驱动 bio + select(0) 睡眠（真机实证唯一可靠超时） */
 #endif
 
 #include "musicbrainz.h"
 #include "debug.h"
+#include "safe_fmt.h"   /* 真机实证：snprintf/sscanf 在 serve 线程死锁（M6 挂死轮） */
+#ifndef HOST_TEST
+#include "amg_server.h" /* amg_drain_pending：mb_http_init/mb_http_get 分段落盘用 */
+#endif
 
 /* 前向声明：定义在封面下载段（HOST_TEST 下为空实现） */
 static void debug_dump_response(const char *tag, const char *resp, size_t total);
+static uint64_t mb_now_us(void);
 static char *find_last(const char *hay, const char *needle);
-#include "debug.h"
 
-#define SYS_TIMER_USLEEP_SYSCALL 141
-
-/* HTTP 状态码（原先取自 libhttp 头，现已移除系统 HTTP 栈） */
 #define MB_HTTP_OK                 200
 #define MB_HTTP_NOT_FOUND          404
 #define MB_HTTP_SERVICE_UNAVAILABLE 503
 
 /* MusicBrainz 端点（传输层据此做 DNS/SNI/Host 头） */
 #define MB_HOST     "musicbrainz.org"
+#define MB_HOST_IP  "142.132.241.153"   /* 2026-12 实测 A 记录，见 mb_http_get 头注 */
 #define MB_PORT     "443"
 #define MB_PATH_FMT \
     "/ws/2/discid/%s?fmt=json&inc=artist-credits+genres&cdstubs=no"
 
-/* Cover Art Archive（front-250 会 307 到 archive.org，见 mb_fetch_cover） */
-#define MB_CAA_HOST "coverartarchive.org"
-
-/* TLS 超时（秒）：连接/握手/收发的总 deadline */
-#define MB_TLS_DEADLINE_US (30ULL * 1000 * 1000)
+#define CACHE_SIZE 8   /* LRU 条目数：由符号地址差恢复（lru_order 32B / 4B） */
 
 /* ------------------------------------------------------------------ */
 /* 响应缓冲                                                              */
 /* ------------------------------------------------------------------ */
 
-#define RESPONSE_SIZE (128 * 1024)  /* 两段式请求：fuzzy 轻量 ~65KB、
+#define RESPONSE_SIZE (48 * 1024)  /* 两段式请求：fuzzy 轻量 ~65KB、
                              * release 详情 ~40KB，均 <128KB */
 static char response[RESPONSE_SIZE];
 
 /* 封面下载缓冲（front-250 JPEG 典型 15~80KB，留足余量） */
-#define COVER_HTTP_BUF_SIZE (160 * 1024)
+#define COVER_HTTP_BUF_SIZE (32 * 1024)
 
 /* ------------------------------------------------------------------ */
 /* LRU 缓存                                                             */
@@ -97,40 +100,32 @@ static uint32_t lru_order[CACHE_SIZE];
 static uint32_t lru_clock = 0;
 static int      http_initialized = 0;
 
-#ifndef HOST_TEST
-static int load_module(int id) __attribute__((unused));
-static int load_module(int id) {
-    /* VSH 进程里 sys_net 已由系统/webMAN 初始化并加载；重复 sysModuleLoad
-     * 会从裸线程阻塞。先查询，已加载就直接返回。 */
-    s32 loaded = sysModuleIsLoaded((sysModuleId)id);
-    if (loaded == 1 || loaded == (s32)SYSMODULE_ERR_DUPLICATE) return 0;
-    s32 result = sysModuleLoad((sysModuleId)id);
-    if (result == 0 || (u32)result == SYSMODULE_ERR_DUPLICATE) return 0;
-    return -1;
-}
-#endif
-
 /* ------------------------------------------------------------------ */
 /* 限流：MusicBrainz 匿名客户端限制约 1 req/s，超频返回 503              */
 /* ------------------------------------------------------------------ */
 
 #define MB_MIN_INTERVAL_US 1100000ULL   /* 1.1 秒 */
 
+static void mb_sleep_us(uint64_t us) {
+#ifdef HOST_TEST
+#ifdef _WIN32
+    Sleep((DWORD)((us + 999ULL) / 1000ULL));
+#else
+    usleep((useconds_t)us);
+#endif
+#else
+    /* 2026-12-08 真机实证：select(0,...) 在 VSH loader 线程里直接卡死
+     * （netprobe 第一版 L0/L1/L2 全部只写出一行）。sys_timer_usleep 同轮实测可用。 */
+    sys_timer_usleep(us);
+#endif
+}
+
 /* 只用于 musicbrainz.org API 的匿名限流；CAA/archive.org/iTunes 等
  * 第三方 CDN 不受此约束，调用方不要对那些主机调 mb_throttle。 */
 static uint64_t last_request_us = 0;
 
-static void mb_sleep_us(uint64_t us) {
-#ifdef HOST_TEST
-    usleep((useconds_t)us);
-#else
-    /* syscall 141 = sys_timer_usleep，进程级睡眠，不忙等 */
-    lv2syscall1(SYS_TIMER_USLEEP_SYSCALL, us);
-#endif
-}
-
 static void mb_throttle(void) {
-    uint64_t now = sysGetSystemTime();
+    uint64_t now = mb_now_us();
 
     if (last_request_us != 0 && now > last_request_us) {
         uint64_t elapsed = now - last_request_us;
@@ -138,7 +133,7 @@ static void mb_throttle(void) {
             mb_sleep_us(MB_MIN_INTERVAL_US - elapsed);
         }
     }
-    last_request_us = sysGetSystemTime();
+    last_request_us = mb_now_us();
 }
 
 /* ------------------------------------------------------------------ */
@@ -169,49 +164,59 @@ static void neg_cache_add(uint32_t id) {
 }
 
 /*
- * libcurl + PolarSSL（TLS 1.2）传输层。
- * 不再加载固件的 HTTP/HTTPS/SSL 系统模块——其 ssl_service 是 2010 年代实现，
- * 无法与要求 TLS 1.2+SNI 的现代服务器（musicbrainz.org 在 Cloudflare 后面）协商。
+ * 传输层 r9 起 = sys_http 固件模块（cellHttp），PolarSSL 手搓链整体删除。
+ * 依据（2026-12-06 第八轮定案）：r1–r8 真机每轮都死在"下一个未验证的
+ * 裸 syscall"（close/select/socket/flush 窗口轮换），手搓客户端在 VSH
+ * 进程里不可收敛。webMAN-MOD/mamba 生态出网一律走 cellHttp——模块在
+ * 自己的内部线程里做 DNS/TLS/IO 且超时内建，worker 只做高层调用，
+ * 整类裸 sys_net 客户端问题消失。SPRX 经 libhttp_stub 的 modinfo 声明
+ * 依赖，内核加载时自动拉起 sys_http.sprx（automatic module），
+ * 不需要 sysModuleLoad（那条路实测死锁，彻底绕开）。
+ * 唯一未知：sys_ssl_crypt 能否与 musicbrainz.org（已关 TLS1.0/1.1）
+ * 协商 TLS1.2——4.91 固件的 PSN 通路在用 TLS1.2，判断可行，本轮实证。
  */
-static int mb_http_init(void) {
 #ifdef HOST_TEST
+static int mb_http_init(void) {
+    /* 宿主机测试：传输由测试进程的 mb_host_http_get 提供，无需网络栈 */
     http_initialized = 1;
     return 0;
+}
 #else
+static int mb_http_init(void) {
+    /* r13：cellHttp 路线判死（r11/r12 实证 cellHttpInit 首调即挂，
+     * 大栈+aligned(128) 池都救不活），传输层回到手搓 PolarSSL。
+     * VSH 里 sys_net 已由系统初始化（我们的 listen/accept 每轮实证），
+     * 从 Cobra 裸线程再调 sysModuleLoad/netInitialize 死锁（实测），
+     * 所以这里什么都不做，只置标志。 */
     if (http_initialized > 0) return 0;
     if (http_initialized < 0) return -1;
-    http_initialized = -1;
 
-#ifdef PS3DK_BUILD
-    /* VSH 插件模式：网络栈由系统/VSH 在开机时初始化（webMAN 的 HTTP/FTP
-     * 即为证据）。从 Cobra 裸线程再调 sysModuleLoad / sysModuleIsLoaded /
-     * netInitialize 都会死锁——实测卡在 sysModuleIsLoaded。这里直接跳过，
-     * 后续 socket()/connect() 使用 VSH 已就绪的网络栈。 */
-    debug_trace("net: VSH mode, skip sysmodule/netInitialize");
-#else
-    if (load_module(SYSMODULE_NET) < 0) {
-        debug_trace("net: load_module FAILED");
-        return -1;
-    }
-    debug_trace("net: before netInitialize");
-    if (netInitialize() < 0) {
-        debug_trace("net: netInitialize FAILED");
-        return -1;
-    }
-#endif
-    debug_trace("net: initialized");
-
+    debug_trace("net: using VSH network stack");
     http_initialized = 1;
     return 0;
-#endif
 }
+/*
+ * r22 探测用：对外暴露一次 HTTPS GET，走的是 mb_http_get 的 PolarSSL 链路。
+ * 复用全局 response 缓冲；只在 serve 线程空闲时调用（探测阶段没有并发查询）。
+ * 返回 0 = 拿到响应，-1 = 失败；状态码与字节数从出参回传。
+ */
+/* r22 forward：mb_probe_* 插在 mb_http_get 定义之前，先声明 */
+static int mb_http_get(const char *host, const char *path, char *response,
+                       size_t response_size, size_t *total_out);
+
+
+
+#endif /* HOST_TEST */
 
 void mb_cache_init(void) {
     memset(cache,     0, sizeof(cache));
     memset(lru_order, 0, sizeof(lru_order));
     lru_clock = 0;
 
-    mb_http_init();
+    /* r9 真机实证：开机在 worker 里调 cellHttpInit 会卡死 VSH（XMB 只剩
+     * 彩带）——sys_http 的初始化不能和 VSH 启动流程并发。这里不再碰
+     * cellHttp：mb_query_locked 首查前自带 mb_http_init()（懒初始化），
+     * 插碟时 VSH 已就绪，才是安全的调用时机。 */
 }
 
 CDInfo *mb_cache_get(uint32_t discid) {
@@ -272,7 +277,7 @@ static const char *json_find_value(const char *json, const char *key) {
     const char *p;
 
     if (!json || !key) return NULL;
-    written = snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    written = safe_snprintf(pattern, sizeof(pattern), "\"%s\"", key);
     if (written < 0 || (size_t)written >= sizeof(pattern)) return NULL;
 
     p = strstr(json, pattern);
@@ -340,7 +345,7 @@ static const char *json_toplevel_value(const char *obj, const char *key) {
     size_t pattern_len;
 
     if (!obj || !key || *obj != '{') return NULL;
-    written = snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    written = safe_snprintf(pattern, sizeof(pattern), "\"%s\"", key);
     if (written < 0 || (size_t)written >= sizeof(pattern)) return NULL;
     pattern_len = (size_t)written;
 
@@ -446,16 +451,116 @@ static int json_get_tracks(const char *json, CDInfo *out) {
     return json_parse_tracks(json_find_value(json, "tracks"), out);
 }
 
-/* 从选定 release 的 media[0].tracks 取曲目，避免与别的 release 错配 */
-static int json_get_tracks_from_release(const char *release, CDInfo *out) {
+/*
+ * 按 position 在 release 的 media[] 里定位某个碟的对象，返回对象起止。
+ * 用 json_skip_value 按顶层对象遍历，跳过 discs[]/tracks[] 的嵌套。
+ * 返回 0 找到（start/end 为对象边界，end 指向对象后的字符）；-1 未找到。
+ */
+static int json_find_media_by_position(const char *release, int position,
+                                       const char **start_out, const char **end_out) {
     const char *media = json_toplevel_value(release, "media");
     const char *p;
 
+    if (!media || *media != '[' || position <= 0) return -1;
+    p = media + 1;
+    while (*p) {
+        const char *obj;
+        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (*p == ']' || *p == '\0') break;
+        if (*p != '{') return -1;
+
+        obj = p;
+        p = json_skip_value(obj);
+        if (!p) return -1;
+
+        {
+            const char *pos = json_toplevel_value(obj, "position");
+            if (pos && (int)strtol(pos, NULL, 10) == position) {
+                if (start_out) *start_out = obj;
+                if (end_out) *end_out = p;
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+/*
+ * 从选定 release 的 media[] 取曲目。
+ *
+ * 关键（2026-12-08 修）：不能固定取 media[0]——多碟套装里插入的可能是
+ * 第 2 碟（Bonus 碟）。第一步已从 DiscID 解析出 disc_number，这里按
+ * position == disc_number 选对应的 media，保证"碟号"和"曲目"来自同一张碟。
+ * position<=0（未知）时回退 media[0]，保持旧行为。
+ *
+ * 注意：第二步 release 详情响应（inc=recordings）的 media[].discs[] 为空，
+ * 无法在这里用 DiscID 匹配，只能靠第一步传下来的 disc_number。
+ */
+static int json_get_tracks_from_release(const char *release, CDInfo *out,
+                                        int position) {
+    const char *obj = NULL, *end = NULL;
+    const char *media;
+
+    if (position > 0 &&
+        json_find_media_by_position(release, position, &obj, &end) == 0 && obj) {
+        return json_parse_tracks(json_toplevel_value(obj, "tracks"), out);
+    }
+
+    /* 回退：media[0]（旧行为，单碟或 position 未知时） */
+    media = json_toplevel_value(release, "media");
+    if (!media || *media != '[') return -1;
+    media++;
+    while (*media && isspace((unsigned char)*media)) media++;
+    if (*media != '{') return -1;
+    return json_parse_tracks(json_toplevel_value(media, "tracks"), out);
+}
+
+/*
+ * 从选定 release 的 media[] 取套件信息：碟数 = 顶层对象个数，
+ * 当前碟号 = 包含指定 DiscID 的那个 media 的 "position"。
+ *
+ * 必须按顶层对象遍历（用 json_skip_value 跳过整个 media 对象），
+ * 不能数 '{' —— media[].discs[] 和 tracks[] 里还有嵌套对象。
+ * 匹配 DiscID 用 media[].discs[].id（MB 28 字符串），全文搜索即可：
+ * 同一 release 内不会出现两个相同的 DiscID。
+ * 返回 0 成功；失败时 out 保持 0（调用方回退 1）。
+ */
+static int json_get_disc_info(const char *release, const char *mb_discid,
+                              uint8_t *count_out, uint8_t *num_out) {
+    const char *media = json_toplevel_value(release, "media");
+    const char *p;
+    int count = 0;
+
     if (!media || *media != '[') return -1;
     p = media + 1;
-    while (*p && isspace((unsigned char)*p)) p++;
-    if (*p != '{') return -1;
-    return json_parse_tracks(json_toplevel_value(p, "tracks"), out);
+    while (*p) {
+        const char *obj;
+        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (*p == ']' || *p == '\0') break;
+        if (*p != '{') return -1;
+
+        obj = p;
+        p = json_skip_value(obj);   /* 先算出本对象边界，p 指向下一个 media */
+        if (!p) return -1;
+        count++;
+
+        /* 该 media 是否含目标 DiscID：只在 [obj, p) 范围内搜。
+         * MB 的 media[].discs[].id 是 28 字符 DiscID，同一 release 内不会重复。 */
+        if (mb_discid && mb_discid[0] && *num_out == 0) {
+            const char *hit = strstr(obj, mb_discid);
+            int found = (hit != NULL && hit < p);
+            if (found) {
+                /* 取顶层 position（用 toplevel 而非全局 strstr：tracks[].position 同名） */
+                const char *pos = json_toplevel_value(obj, "position");
+                if (pos) {
+                    long v = strtol(pos, NULL, 10);
+                    if (v > 0 && v < 256) *num_out = (uint8_t)v;
+                }
+            }
+        }
+    }
+    if (count > 0 && count < 256) *count_out = (uint8_t)count;
+    return (count > 0) ? 0 : -1;
 }
 
 /*
@@ -463,17 +568,48 @@ static int json_get_tracks_from_release(const char *release, CDInfo *out) {
  * "YYYY-MM-DD"。AMG 固件解码器按字符串偏移 0/5/8 读数字且无长度检查，
  * 缺月份/日会解析出乱码（ps3-cddb fact 6），所以缺省补 01。
  */
+/*
+ * 手工解析 "YYYY[-MM[-DD]]"（语义对齐原 sscanf "%4d-%2d-%2d"：
+ * 缺省段保留调用方初值 month=1/day=1，年至少 1 位数字）。
+ * sscanf 与 snprintf 走同一把 newlib stdio/_REENT 锁——真机实证死锁。
+ */
+static int mb_parse_date(const char *s, int *year, int *month, int *day) {
+    int n, v;
+    const char *p = s;
+    int got;
+
+    n = 0; v = 0;
+    while (*p >= '0' && *p <= '9' && n < 4) { v = v * 10 + (*p - '0'); p++; n++; }
+    if (n == 0) return 0;
+    *year = v;
+    got = 1;
+    if (*p == '-') {
+        p++; n = 0; v = 0;
+        while (*p >= '0' && *p <= '9' && n < 2) { v = v * 10 + (*p - '0'); p++; n++; }
+        if (n > 0) {
+            *month = v;
+            got = 2;
+            if (*p == '-') {
+                p++; n = 0; v = 0;
+                while (*p >= '0' && *p <= '9' && n < 2) { v = v * 10 + (*p - '0'); p++; n++; }
+                if (n > 0) { *day = v; got = 3; }
+            }
+        }
+    }
+    return got;
+}
+
 static void normalize_release_date(char *s, size_t size) {
     int year = 0, month = 1, day = 1;
 
     if (!s || s[0] == '\0') return;
-    if (sscanf(s, "%4d-%2d-%2d", &year, &month, &day) < 1 || year < 1) {
+    if (mb_parse_date(s, &year, &month, &day) < 1 || year < 1) {
         s[0] = '\0';
         return;
     }
     if (month < 1 || month > 12) month = 1;
     if (day < 1 || day > 31) day = 1;
-    snprintf(s, size, "%04d-%02d-%02d", year, month, day);
+    safe_snprintf(s, size, "%04d-%02d-%02d", year, month, day);
 }
 
 static const char *json_find_release_block(const char *json) {    const char *p = json_find_value(json, "releases");
@@ -487,7 +623,7 @@ static const char *json_find_release_block(const char *json) {    const char *p 
 static int json_find_num_in_range(const char *start, const char *end,
                                   const char *key, int *out) {
     char needle[64];
-    int n = snprintf(needle, sizeof(needle), "\"%s\"", key);
+    int n = safe_snprintf(needle, sizeof(needle), "\"%s\"", key);
     if (n < 0 || (size_t)n >= sizeof(needle)) return -1;
 
     const char *p = start;
@@ -595,6 +731,22 @@ static int json_get_release_str(const char *release, const char *key,
                                 char *out, size_t out_size) {
     if (!release) return -1;
     return json_copy_string(json_toplevel_value(release, key), out, out_size);
+}
+
+/*
+ * 取 release 顶层 "release-group":{"id":"..."} 的 UUID。
+ * 该字段需 inc=release-groups（已在请求 1 加）。release-group 代表整张
+ * 专辑而非某个压盘，封面跨地区统一——避免取到带侧标/贴纸的日版封面。
+ * 用 json_toplevel_value 两层取，防止 media[].tracks[] 里的同名 id 污染。
+ */
+static void json_get_release_group_id(const char *release,
+                                      char *out, size_t out_size) {
+    const char *rg;
+
+    if (!release) return;
+    rg = json_toplevel_value(release, "release-group");
+    if (!rg || *rg != '{') return;
+    json_copy_string(json_toplevel_value(rg, "id"), out, out_size);
 }
 
 /*
@@ -710,178 +862,715 @@ static int json_extract_artist_credit(const char *arr, char *out, size_t out_siz
 }
 
 #ifndef HOST_TEST
+#include "amg_server.h"   /* amg_drain_pending：网络段分段落盘 */
+#include <polarssl/net.h>
+#include <polarssl/ssl.h>
+#include <polarssl/ctr_drbg.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netdb.h>       /* r38：gethostbyname / struct hostent（封面链需要按 host 解析） */
+#include <arpa/inet.h>    /* inet_addr */
+#include <errno.h>
+  /* sys_net_if_ctl + SYS_NET_CC_GET_MEMORY_FREE_CURRENT
+                           * webMAN include/init/socket.h 的 wait_for_new_socket
+                           * 同款：建 socket 前查内核网络内存，见下方函数。 */
 /* ------------------------------------------------------------------ */
-/* HTTP请求：裸 PolarSSL 手写 HTTPS（Moonlight 路线）                     */
+/* HTTP 传输：PolarSSL 手搓客户端，r13 重建（路线 B2）                   */
 /* ------------------------------------------------------------------ */
 
 /*
- * TLS 随机源：LV2 sysGetRandomNumber（每次最多 64 字节），
- * 失败回退到系统时间做种子的 LCG。polarssl 默认熵源读 /dev/urandom，
- * PS3 上不存在，因此像 Moonlight 一样整个替换掉。
+ * r11/r12 实证：cellHttpInit 首调即挂（大栈+对齐池均无效）→ 路线 B 死。
+ * 本节按 wdcheck_baseline（12-03 骨架）+ r8 全部真机教训重建：
+ *   - 硬编码 IP：netGetHostByName 从未被执行过（r7b/r8 都死在 throttle），
+ *     属未证实原语；MB 的 A 记录稳定（2026-12 实测 Hetzner）；
+ *   - 大对象全 static：r7b 实证 16KB 栈会被 ssl_context 写穿；
+ *   - select 驱动 bio：r8 实证 SO_RCVTIMEO/SNDTIMEO 不可靠、SO_NBIO 是
+ *     空操作，select 是本环境唯一实证可用的等待原语；
+ *   - 纯阻塞 connect：非阻塞要 SO_NBIO（空操作）或 fcntl（未证实），
+ *     服务器可达时 connect 亚秒完成，不可达时靠日志分段定位；
+ *   - 绝不 close(fd)：M3 实证 close 必挂，每次查询泄漏 1 个 fd 可接受；
+ *   - 时间源 mb_now_us()=timebase 寄存器（r12：sysGetSystemTime 首调即挂
+ *     是 r7b/r8 真凶）；熵源同理弃用 sysGetRandomNumber（从未执行过，
+ *     VERIFY_NONE+只读元数据不需要密码学随机）；
+ *   - snprintf/sscanf 真机死锁（M6 实证）→ safe_snprintf + 手工解析。
  */
+
+#define MB_TLS_DEADLINE_US (30ULL * 1000 * 1000)
+#define MB_IO_TIMEOUT_SEC  10
+
+/* r38：按 host 解析 IP（带缓存）。
+ *
+ * r37 曾把封面失败判成"连错服务器"——因为日志里 target 是
+ * 142.132.241.153 而请求的是 coverartarchive.org。
+ * **那个判断是错的**：r39 实测 coverartarchive.org 与 musicbrainz.org
+ * 解析到同一个 IP（MetaBrainz 同机托管），那个 IP 本来就是对的。
+ *
+ * 真正的错误码是 0xffffb180 = -0x4E80 = POLARSSL_ERR_ECP_FEATURE_UNAVAILABLE，
+ * 即"服务端选的椭圆曲线我们的库里没有"（根因见 polarssl config.h 的曲线注释）。
+ *
+ * 这段按 host 解析仍然保留并且是必要的：封面链最后一跳是
+ * iaXXXXXXXX.us.archive.org（按碟变化，与 MetaBrainz 不同机），
+ * 硬编码覆盖不了。r38 的探针顺带证明了 vsh 里 gethostbyname 是可用的
+ * （它给 coverartarchive.org 返回的正是正确 IP）。
+ */
+static struct {
+    char     host[64];
+    uint32_t ip;        /* 网络字节序 */
+} mb_dns_cache[6];
+static int mb_dns_cache_n = 0;
+
+/* 定义在下方，解析器要先用 */
+static uint32_t mb_parse_ip4(const char *s);
+
+/* ------------------------------------------------------------------ */
+/* 自带 DNS 解析（UDP，RFC1035 的 A 查询子集）                          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 为什么自己写：
+ *   r38 实测 libnet 的 gethostbyname("coverartarchive.org") 返回的是
+ *   musicbrainz.org 的 IP（142.132.241.153）。这不是"查不到"，而是
+ *   **返回了一个错误的地址**——TCP 能连上、TLS 才失败，最容易被误判。
+ *   webMAN 用得通是因为它跑在 app 环境；VSH 里这条路不可信。
+ *
+ * 这里只做一件事：给一个域名，发一个 A 查询，解析出第一个 A 记录。
+ * 不做 CNAME 展开（服务器通常已在应答里带上 A 记录），不做重试风暴。
+ */
+#define MB_DNS_QUERY_TIMEOUT_US (3ULL * 1000 * 1000)
+#define MB_DNS_MSG_MAX          512
+
+/* 候选 DNS 服务器：公网两家 + 常见家庭网关 */
+static const char *mb_dns_servers[] = {
+    "8.8.8.8",
+    "1.1.1.1",
+    "192.168.1.1",
+};
+
+static uint16_t mb_be16(const unsigned char *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static uint32_t mb_be32(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* 把域名编成 DNS 的 label 形式，返回写入长度，失败 0 */
+static int mb_dns_encode_qname(unsigned char *buf, int cap, const char *host) {
+    int n = 0;
+    const char *p = host;
+
+    while (*p) {
+        const char *dot = p;
+        int len;
+        while (*dot && *dot != '.') dot++;
+        len = (int)(dot - p);
+        if (len <= 0 || len > 63) return 0;
+        if (n + 1 + len + 1 >= cap) return 0;
+        buf[n++] = (unsigned char)len;
+        memcpy(buf + n, p, (size_t)len);
+        n += len;
+        if (*dot == '.') dot++;
+        p = dot;
+    }
+    if (n + 1 >= cap) return 0;
+    buf[n++] = 0;
+    return n;
+}
+
+/*
+ * 在应答里跳过 / 解析一个域名（可能是压缩指针）。
+ * 返回跳过后的偏移；*out_name 可为 NULL。
+ */
+static int mb_dns_skip_name(const unsigned char *msg, int len, int off) {
+    int guard = 0;
+
+    while (off < len && guard++ < 128) {
+        unsigned char c = msg[off];
+        if ((c & 0xC0) == 0xC0) return (off + 2 <= len) ? off + 2 : -1;
+        if (c == 0) return off + 1;
+        off += 1 + (int)c;
+    }
+    return -1;
+}
+
+/*
+ * 发一次 A 查询。成功返回 0 并把网络字节序 IP 写入 *out_ip。
+ */
+static int mb_dns_lookup(const char *host, uint32_t *out_ip) {
+    unsigned char q[MB_DNS_MSG_MAX];
+    unsigned char r[MB_DNS_MSG_MAX];
+    int qlen, i;
+    uint16_t qid = 0x5A37;
+
+    if (!host || !out_ip) return -1;
+
+    memset(q, 0, sizeof q);
+    q[0] = (unsigned char)(qid >> 8);
+    q[1] = (unsigned char)(qid & 0xFF);
+    q[2] = 0x01;                 /* RD = 1 */
+    q[5] = 0x01;                 /* QDCOUNT = 1 */
+    qlen = 12;
+    {
+        int n = mb_dns_encode_qname(q + qlen, (int)sizeof q - qlen, host);
+        if (n <= 0) return -1;
+        qlen += n;
+    }
+    q[qlen++] = 0x00; q[qlen++] = 0x01;   /* QTYPE  = A  */
+    q[qlen++] = 0x00; q[qlen++] = 0x01;   /* QCLASS = IN */
+
+    for (i = 0; i < (int)(sizeof mb_dns_servers / sizeof mb_dns_servers[0]); i++) {
+        struct sockaddr_in sa;
+        int fd, ret, off, ancount, k;
+        uint64_t deadline;
+
+        fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd < 0) {
+            debug_log(DEBUG_LEVEL_ERROR, "mb: dns socket fd=%d", fd);
+            return -1;
+        }
+
+        memset(&sa, 0, sizeof sa);
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(53);
+        sa.sin_addr.s_addr = mb_parse_ip4(mb_dns_servers[i]);
+
+        ret = (int)sendto(fd, q, (size_t)qlen, 0,
+                          (struct sockaddr *)&sa, (socklen_t)sizeof sa);
+        debug_log(DEBUG_LEVEL_INFO, "mb: dns q %s via %s sendto=%d",
+                  host, mb_dns_servers[i], ret);
+        if (ret != qlen) { socketclose(fd); continue; }
+
+        deadline = mb_now_us() + MB_DNS_QUERY_TIMEOUT_US;
+        for (;;) {
+            fd_set rfds;
+            struct timeval tv;
+            int ready;
+
+            if (mb_now_us() > deadline) { ret = -1; break; }
+
+            FD_ZERO(&rfds);
+            FD_SET(fd, &rfds);
+            tv.tv_sec = 1;
+            tv.tv_usec = 0;
+            ready = select(fd + 1, &rfds, NULL, NULL, &tv);
+            if (ready < 0) { ret = -1; break; }
+            if (ready == 0) continue;
+
+            ret = (int)recvfrom(fd, r, sizeof r, 0, NULL, NULL);
+            break;
+        }
+        socketclose(fd);
+
+        if (ret <= 12) {
+            debug_log(DEBUG_LEVEL_ERROR, "mb: dns %s via %s recv=%d",
+                      host, mb_dns_servers[i], ret);
+            continue;
+        }
+        if (mb_be16(r) != qid) {
+            debug_log(DEBUG_LEVEL_ERROR, "mb: dns %s id mismatch", host);
+            continue;
+        }
+        /* RCODE 必须为 0（NOERROR），且至少 1 条应答 */
+        if ((r[3] & 0x0F) != 0) {
+            debug_log(DEBUG_LEVEL_ERROR, "mb: dns %s rcode=%d via %s",
+                      host, (int)(r[3] & 0x0F), mb_dns_servers[i]);
+            continue;
+        }
+        ancount = mb_be16(r + 6);
+        if (ancount <= 0) {
+            debug_log(DEBUG_LEVEL_ERROR, "mb: dns %s ancount=0", host);
+            continue;
+        }
+
+        /* 跳过问题区 */
+        off = mb_dns_skip_name(r, ret, 12);
+        if (off < 0) continue;
+        off += 4;
+
+        /* 扫描应答记录，取第一条 A（先跟随 CNAME 也能到） */
+        for (k = 0; k < ancount && off > 0 && off + 10 <= ret; k++) {
+            uint16_t type, cls, rdlen;
+            int next;
+
+            next = mb_dns_skip_name(r, ret, off);
+            if (next < 0) break;
+            off = next;
+            if (off + 10 > ret) break;
+
+            type  = mb_be16(r + off);
+            cls   = mb_be16(r + off + 2);
+            rdlen = mb_be16(r + off + 8);
+            off += 10;
+            if (off + rdlen > ret) break;
+
+            if (type == 1 && cls == 1 && rdlen == 4) {
+                uint32_t ip;
+                memcpy(&ip, r + off, 4);       /* 已是网络字节序 */
+                *out_ip = ip;
+                debug_log(DEBUG_LEVEL_INFO,
+                          "mb: dns %s = %u.%u.%u.%u via %s (ttl=%u)",
+                          host, r[off], r[off + 1], r[off + 2], r[off + 3],
+                          mb_dns_servers[i],
+                          (unsigned)mb_be32(r + off - 6));
+                return 0;
+            }
+            off += rdlen;
+        }
+        debug_log(DEBUG_LEVEL_ERROR, "mb: dns %s no A record via %s",
+                  host, mb_dns_servers[i]);
+    }
+    return -1;
+}
+
+/*
+ * 已知可用 IP 表：命中就不走 DNS。
+ *
+ * 目的很明确——**保护已经验证过的文字链**。musicbrainz.org 的 IP 从 r24 用到
+ * r36 都正常，没理由为了封面把它也放到 DNS 风险里；万一 vsh 里
+ * gethostbyname 不可用，文字链也不该被拖垮。
+ * 出现在这里的条目都是"曾经真机连通"的，不放猜测值。
+ */
+static const struct {
+    const char *host;
+    const char *ip;
+} mb_known_ip[] = {
+    { "musicbrainz.org",     "142.132.241.153" },
+};
+
+static uint32_t mb_resolve_host(const char *host)
+{
+    uint32_t ip;
+    int i;
+
+    if (!host || !host[0]) return 0;
+
+    /* 已经是点分四段就直接用，不走 DNS */
+    ip = mb_parse_ip4(host);
+    if (ip != 0) return ip;
+
+    /* 已知 IP 优先（文字链的保护） */
+    for (i = 0; i < (int)(sizeof mb_known_ip / sizeof mb_known_ip[0]); i++) {
+        if (strcmp(mb_known_ip[i].host, host) == 0) {
+            ip = mb_parse_ip4(mb_known_ip[i].ip);
+            debug_log(DEBUG_LEVEL_INFO, "mb: ip %s -> 0x%x (builtin table)",
+                      host, (unsigned)ip);
+            return ip;
+        }
+    }
+
+    /* 缓存命中 */
+    for (i = 0; i < mb_dns_cache_n; i++) {
+        if (strcmp(mb_dns_cache[i].host, host) == 0) {
+            debug_log(DEBUG_LEVEL_INFO, "mb: dns %s -> 0x%x (cached)",
+                      host, (unsigned)mb_dns_cache[i].ip);
+            return mb_dns_cache[i].ip;
+        }
+    }
+
+    /*
+     * r40：恢复 gethostbyname 为主，手写 DNS 降为备用。
+     *
+     * r39 那版注释说"gethostbyname 对 coverartarchive.org 返回了 MB 的地址，
+     * 说明它只是返回残留缓冲"——**这个判断是错的**：
+     * coverartarchive.org 与 musicbrainz.org 本来就同属 MetaBrainz、
+     * 解析到同一个 IP（142.132.241.153）。它返回的正是正确答案。
+     *
+     * 反过来，手写 DNS 这条路在 r39 实测中把 archive.org 解析成了
+     * 65.49.26.98；而同一台开发机直连 8.8.8.8 拿到的真值是
+     * 207.241.224.2，且 65.49.26.98 的 TCP 虽然能连、TLS 层却是
+     * 直接 EOF——不是 archive.org 的节点。
+     *
+     * 所以顺序改成：libnet 的 gethostbyname（走系统 DNS，最可信）
+     *              -> 失败才用手写 UDP 查询（链路可打印，便于现场定位）。
+     */
+    {
+        struct hostent *he = gethostbyname(host);
+
+        if (he && he->h_addr_list && he->h_addr_list[0] &&
+            he->h_length == 4 && he->h_addrtype == AF_INET) {
+            memcpy(&ip, he->h_addr_list[0], 4);
+            debug_log(DEBUG_LEVEL_INFO, "mb: gethostbyname %s -> %u.%u.%u.%u",
+                      host, (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
+                      (ip >> 8) & 0xFF, ip & 0xFF);
+            goto resolved;
+        }
+        debug_log(DEBUG_LEVEL_ERROR,
+                  "mb: gethostbyname %s failed, falling back to raw DNS", host);
+    }
+
+    if (mb_dns_lookup(host, &ip) != 0) {
+        debug_log(DEBUG_LEVEL_ERROR,
+                  "mb: dns %s FAILED (no A record via builtin resolver)", host);
+        return 0;
+    }
+
+resolved:
+    if (mb_dns_cache_n < (int)(sizeof mb_dns_cache / sizeof mb_dns_cache[0])) {
+        strncpy(mb_dns_cache[mb_dns_cache_n].host, host,
+                sizeof mb_dns_cache[0].host - 1);
+        mb_dns_cache[mb_dns_cache_n].host[sizeof mb_dns_cache[0].host - 1] = '\0';
+        mb_dns_cache[mb_dns_cache_n].ip = ip;
+        mb_dns_cache_n++;
+    }
+
+    debug_log(DEBUG_LEVEL_INFO, "mb: dns %s -> 0x%x", host, (unsigned)ip);
+    return ip;
+}
+
+static ssl_context     mb_ssl;
+static ctr_drbg_context mb_ctr_drbg;
+static int             mb_bio_fd = -1;
+
+/* 熵源：TB 时间base 做种的 LCG（零 syscall，见头注） */
+/* 2026-12-10 实机（r22/r23）：connect 一直等不到可写 = 目标地址可能是坏的。
+ * inet_addr 在 VSH 里从未被验证过（可能是它返回了 INADDR_NONE），
+ * 这里自带解析并打印结果，不再依赖 libc。返回网络字节序。 */
+static uint32_t mb_parse_ip4(const char *s)
+{
+    uint32_t ip = 0;
+    int part = 0, digits = 0;
+
+    if (!s) return 0;
+    while (*s) {
+        if (*s >= '0' && *s <= '9') {
+            part = part * 10 + (*s - '0');
+            digits++;
+            if (digits > 3) return 0;
+        } else if (*s == '.') {
+            ip = (ip << 8) | (uint32_t)(part & 0xFF);
+            part = 0; digits = 0;
+        } else return 0;
+        s++;
+    }
+    if (digits == 0) return 0;
+    ip = (ip << 8) | (uint32_t)(part & 0xFF);
+    return ip;                     /* 大端拼装，等价于 htonl 结果 */
+}
+
 static int mb_entropy_func(void *data, unsigned char *out, size_t len) {
+    static uint64_t seed = 0;
     unsigned char *p = out;
     (void)data;
-
-    while (len > 0) {
-        size_t chunk = len > 64 ? 64 : len;
-        if (sysGetRandomNumber(p, chunk) == 0) {
-            p += chunk;
-            len -= chunk;
-        } else {
-            static unsigned int seed = 0;
-            if (seed == 0) seed = (unsigned int)sysGetSystemTime() | 1;
-            while (len--) {
-                seed = seed * 1103515245u + 12345u;
-                *p++ = (unsigned char)(seed >> 16);
-            }
-        }
+    if (seed == 0) seed = mb_now_us() ^ 0x9E3779B97F4A7C15ULL;
+    while (len--) {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        *p++ = (unsigned char)(seed >> 33);
     }
     return 0;
 }
 
 /*
- * 限定为 TLS1.2 + ECDHE-RSA + AES 白名单。
- * 注意：TLS_RSA_WITH_* 系列不可用——裁剪 config 时已关闭
- * POLARSSL_KEY_EXCHANGE_RSA_ENABLED，对应套件条目在编译期即被剔除
- * （ssl_ciphersuites.c 的 RSA 区间），填进表里只是无效占位，会被
- * ClientHello 构建静默跳过。保留 3 个 ECDHE_RSA 套件即覆盖
- * Cloudflare（musicbrainz.org）的全部 RSA 证书握手场景。
+ * TLS1.2 白名单。
+ *
+ * r37：必须同时包含 ECDHE_RSA 与 ECDHE_ECDSA——两个源的要求正好相反，
+ * 这一点在宿主机上用强制 TLS1.2 实测过：
+ *
+ *   coverartarchive.org   ECDHE_RSA   -> handshake_failure
+ *                         ECDHE_ECDSA -> OK
+ *   archive.org           ECDHE_RSA   -> OK
+ *                         ECDHE_ECDSA -> handshake_failure
+ *
+ * 封面链是 coverartarchive.org(307) -> archive.org(302) -> iaXXXXXX.us.archive.org(200)，
+ * 前两跳一个只认 ECDSA、一个只认 RSA。只有 RSA 套件时第一跳就失败，
+ * 封面永远拿不到；只有 ECDSA 套件时第二跳失败。
+ *
+ * musicbrainz.org 只认 RSA，所以 RSA 放在前面：服务端取"第一个双方都支持的"，
+ * MB 仍走 RSA（已验证可用），CAA 则自动落到 ECDSA 那几条。
+ *
+ * ECDHE_ECDSA 的密钥交换签名验证走 ecdsa_verify（EC 点运算），不碰
+ * mpi_exp_mod，因此不受 r29 那个 ppu64 模幂问题影响。
  */
 static const int mb_ciphers[] = {
+    /* RSA：musicbrainz.org / archive.org / itunes */
     TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
     TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
     TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
+    /* ECDSA：coverartarchive.org */
+    TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256,
     0
 };
 
 /*
- * 有界 connect：非阻塞 connect + poll 轮询（Moonlight 同款），
- * 避免 sys_net 阻塞 connect 在不可达网络上挂死几十秒。
+ * 建 socket 前的内核网络内存门控——照抄 webMAN include/init/socket.h 的
+ * wait_for_new_socket()。原理：PS3 的 socket() 要从内核网络协议控制块
+ * (PCB) 池分配内存；开机早期 VSH 尚未把这池子备好，此时裸 socket() 会
+ * 阻塞/挂整机。webMAN 的所有出站都先查 free_current >= 256KiB 才建 socket，
+ * 不足就睡 2 秒重试 10 次。这就是 webMAN 不挂的关键保护，项目此前完全没有。
+ *
+ * 与 webMAN 的一处差异：webMAN 用 sys_ppu_thread_sleep(2)，本项目改用
+ * mb_sleep_us()（select(0)）——后者在本环境每轮 drain 都在用、实证可用，
+ * 而 sys_timer_usleep/thread_sleep 在开机路径属未证实原语（见 mb_now_us 注）。
+ *
+ * 返回 0 = 可以继续建 socket；非 0 = 重试耗尽，放弃本次查询（不挂机）。
  */
-static int mb_connect_bounded(int fd, const struct sockaddr_in *addr,
-                              int timeout_ms) {
-    int nbio = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NBIO, &nbio, sizeof nbio);
+#define MB_MIN_KERNEL_FREE   (256 * 1024)
+#define MB_SOCK_MAX_TRIES    10
+#define MB_SOCK_RETRY_US     (2ULL * 1000 * 1000)
 
-    int rc = connect(fd, (const struct sockaddr *)addr, sizeof *addr);
-    if (rc == 0) {
-        nbio = 0;
-        setsockopt(fd, SOL_SOCKET, SO_NBIO, &nbio, sizeof nbio);
-        return 0;
-    }
-    if (errno != NET_EINPROGRESS && errno != NET_EWOULDBLOCK && errno != NET_EALREADY) {
-        return -1;
-    }
+static int mb_wait_for_socket(void) {
+    int tries;
 
-    struct pollfd pfd = { fd, POLLOUT, 0 };
-    int elapsed = 0;
-    while (elapsed < timeout_ms) {
-        int pr = poll(&pfd, 1, 100);
-        if (pr > 0 && (pfd.revents & POLLOUT)) {
-            int err = 0;
-            socklen_t errlen = sizeof err;
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errlen) == 0 &&
-                err == 0) {
-                nbio = 0;
-                setsockopt(fd, SOL_SOCKET, SO_NBIO, &nbio, sizeof nbio);
-                return 0;
-            }
-            return -1;
+    /* 2026-12-08 真机双对照结论：sys_net_if_ctl(GET_MEMORY_FREE_CURRENT) 在
+     * VSH 裸线程里必挂（15s/60s 延时、先建 socket、先初始化网络四种变体全挂），
+     * 而且这个门控并非必要——移除后 socket() 立刻返回合法 fd 0x40000000。
+     * 改成用 socket() 返回值合法性做就绪判据，与 netprobe L7 的 S0 段一致。 */
+    for (tries = 0; tries < MB_SOCK_MAX_TRIES; tries++) {
+        int probe = socket(AF_INET, SOCK_STREAM, 0);
+        if (probe >= 0) {
+            socketclose(probe);
+            return 0;
         }
-        if (pr < 0 && errno != NET_EINTR) return -1;
-        elapsed += 100;
+        amg_drain_pending();          /* 等待期解 VSH 持锁，别让它干等 */
+        sys_timer_usleep(MB_SOCK_RETRY_US);
     }
-    return -1;   /* 超时 */
+    debug_log(DEBUG_LEVEL_ERROR, "mb: net stack not ready after %d tries", tries);
+    return -1;
+}
+
+/* select 驱动的收发 bio（实证唯一可靠超时，见头注）。
+ *
+ * r27：BIO 是"握手挂死"最可疑的一层——若 select() 本身不返回，外面的
+ * 30 秒轮询根本没有机会执行。这里对前若干次调用逐次落盘，把
+ * "select 不返回" 与 "握手状态机空转" 区分开。 */
+#define MB_BIO_LOG_MAX 16
+static int mb_bio_calls = 0;
+
+static int mb_bio_recv(void *ctx, unsigned char *buf, size_t len) {
+    int fd = *(const int *)ctx;
+    fd_set rfds;
+    struct timeval tv;
+    int n, sel;
+    int tag = (mb_bio_calls < MB_BIO_LOG_MAX) ? ++mb_bio_calls : 0;
+
+    if (tag) debug_log(DEBUG_LEVEL_INFO, "mb: bio recv enter #%d fd=%d len=%u",
+                       tag, fd, (unsigned)len);
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    tv.tv_sec = MB_IO_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+    sel = select(fd + 1, &rfds, NULL, NULL, &tv);
+    if (tag) debug_log(DEBUG_LEVEL_INFO, "mb: bio recv select=%d #%d",
+                       sel, tag);
+    if (sel <= 0)
+        return POLARSSL_ERR_NET_CONN_RESET;   /* 1.3.9 裁剪版无 NET_TIMEOUT */
+    n = (int)recv(fd, buf, len, 0);
+    if (tag) debug_log(DEBUG_LEVEL_INFO, "mb: bio recv n=%d #%d", n, tag);
+    if (n < 0) return POLARSSL_ERR_NET_CONN_RESET;   /* 真错误 */
+    if (n == 0) return 0;                            /* 干净 EOF：ssl_read 会返回 0 */
+    return n;
+}
+
+static int mb_bio_send(void *ctx, const unsigned char *buf, size_t len) {
+    int fd = *(const int *)ctx;
+    fd_set wfds;
+    struct timeval tv;
+    int n;
+
+    FD_ZERO(&wfds);
+    FD_SET(fd, &wfds);
+    tv.tv_sec = MB_IO_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+    if (select(fd + 1, NULL, &wfds, NULL, &tv) <= 0)
+        return POLARSSL_ERR_NET_WANT_WRITE;
+    n = (int)send(fd, buf, len, 0);
+    if (n <= 0) return POLARSSL_ERR_NET_CONN_RESET;
+    return n;
+}
+
+/* 手工解析状态行 "HTTP/1.1 NNN ..."（sscanf 真机死锁） */
+static int mb_parse_status(const char *resp) {
+    const char *sp;
+    int code = 0, digits = 0;
+
+    if (strncmp(resp, "HTTP/", 5) != 0) return -1;
+    sp = strchr(resp, ' ');
+    if (!sp) return -1;
+    while (sp[1 + digits] >= '0' && sp[1 + digits] <= '9' && digits < 3) {
+        code = code * 10 + (sp[1 + digits] - '0');
+        digits++;
+    }
+    return digits == 3 ? code : -1;
 }
 
 /*
  * 发起一次 HTTPS GET，返回 HTTP 状态码（传输层失败返回 -1）。
- * 响应（头部+body）整体落入 response 缓冲——调用方用
- * strstr("\r\n\r\n") 分离。TLS1.2 强制 + SNI（Cloudflare 必需）+
- * SSL_VERIFY_NONE（与 curl/PKGi 方案一致：只读元数据，无敏感数据）。
+ * 响应（头部+body）整体落入 response——调用方按最后一个 \r\n\r\n 切分。
  */
 static int mb_http_get(const char *host, const char *path, char *response,
                        size_t response_size, size_t *total_out) {
-    static const int recv_timeout_sec = 10;
-    static const int connect_timeout_ms = 20000;
+    static char request[512];
+    static unsigned char rbuf[1024];
+    static struct sockaddr_in serv_addr;
+    int request_len;
     int fd = -1;
     int result = -1;
     int status_code = -1;
-    ssl_context ssl;
-    ctr_drbg_context ctr_drbg;
-    size_t total = 0;
+    size_t total = 0, written;
     uint64_t deadline;
+    int ret;
 
     *total_out = 0;
     response[0] = '\0';
-    memset(&ssl, 0, sizeof ssl);
+    memset(&mb_ssl, 0, sizeof mb_ssl);
 
-    /*
-     * TCP 连接 + DNS。
-     * netGetHostByName 返回 struct net_hostent（字段是 32 位地址），
-     * 不能用 BSD 的 struct hostent 指针接收——两者布局不同，
-     * h_addr_list 的偏移不一致，会读到错误地址甚至野指针。
-     * 按 u32 语义解引用，与 hook_net.c 的处理保持一致。
-     */
-    struct net_hostent *he = netGetHostByName(host);
-    uint32_t addr_ref;
+    /* r17（2026-12-06 r15/r16 复盘）：本函数内所有 debug_buffer_flush
+     * 删除——单线程 worker 里 VSH 的下一个 sdkrequest 若落在
+     * "drain 完成→fsOpen" 的微秒缝隙，它持 FS 锁等响应、我们持锁等待
+     * 无人在 accept loop → 必死锁（两轮实证死在入口 flush）。整条
+     * mb_query 链路零 FS 调用，日志全留缓冲，由 amg_cache_refresh 的
+     * out: 段统一落盘；drain 保留（纯 net，解除 VSH 持锁）。 */
+    debug_log(DEBUG_LEVEL_INFO, "mb: get %s%s", host, path);
+    amg_drain_pending();
 
-    if (!he || !he->h_addr_list) return -1;
-    addr_ref = *(uint32_t *)(uintptr_t)he->h_addr_list;
-    if (!addr_ref) return -1;
-
-    fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-
-    struct sockaddr_in serv_addr;
     memset(&serv_addr, 0, sizeof serv_addr);
     serv_addr.sin_family = AF_INET;
     serv_addr.sin_port = htons(443);
-    memcpy(&serv_addr.sin_addr, (void *)(uintptr_t)addr_ref,
-           sizeof serv_addr.sin_addr);
-
-    struct timeval tv;
-    tv.tv_sec = recv_timeout_sec;
-    tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-
-    if (mb_connect_bounded(fd, &serv_addr, connect_timeout_ms) < 0) {
-        close(fd);
-        return -1;
+    /*
+     * r38：按**本次请求的 host** 解析，不再一律用 MB_HOST_IP。
+     * 封面链最后一跳是 ia*.us.archive.org，与 MetaBrainz 不同机，必须真解析。
+     * （注意：coverartarchive.org 与 musicbrainz.org 恰好同 IP，
+     *  所以 r37 那次"解析结果看着像 MB 的 IP"其实是正确的。）
+     */
+    serv_addr.sin_addr.s_addr = mb_resolve_host(host);
+    debug_log(DEBUG_LEVEL_INFO, "mb: target %s:%d ip=0x%x",
+              host, 443, (unsigned)serv_addr.sin_addr.s_addr);
+    if (serv_addr.sin_addr.s_addr == 0) {
+        debug_log(DEBUG_LEVEL_ERROR, "mb: cannot resolve %s, abort", host);
+        goto cleanup;
     }
 
-    /* TLS 初始化 */
-    if (ctr_drbg_init(&ctr_drbg, mb_entropy_func, NULL, NULL, 0) != 0 ||
-        ssl_init(&ssl) != 0) {
-        close(fd);
-        return -1;
+    /* webMAN 规范：建 socket 前先过内核网络内存门控（mb_wait_for_socket）。
+     * 这一步是 webMAN 不挂的基石，项目此前直接 socket() 跳过了。 */
+    if (mb_wait_for_socket() != 0)
+        goto cleanup;
+
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    debug_log(DEBUG_LEVEL_INFO, "mb: socket fd=%d", fd);
+    amg_drain_pending();
+    if (fd < 0) return -1;
+    mb_bio_fd = fd;
+
+    /* webMAN connect_to_server_ex 同款：connect 前给 SNDTIMEO 兜底。
+     * 项目头注说 SO_*TIMEO "不可靠"——那是指单靠它做 recv 超时；这里按
+     * webMAN 用法给 connect 加保险，recv/send 仍由 select BIO 兜底。 */
+    {
+        struct timeval tv;
+        tv.tv_sec = 30;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     }
 
-    ssl_set_endpoint(&ssl, SSL_IS_CLIENT);
-    ssl_set_authmode(&ssl, SSL_VERIFY_NONE);
-    ssl_set_rng(&ssl, ctr_drbg_random, &ctr_drbg);
-    ssl_set_bio(&ssl, net_recv, &fd, net_send, &fd);
-    ssl_set_ciphersuites(&ssl, mb_ciphers);
-    ssl_set_min_version(&ssl, SSL_MAJOR_VERSION_3, SSL_MINOR_VERSION_3);
-    ssl_set_max_version(&ssl, SSL_MAJOR_VERSION_3, SSL_MINOR_VERSION_3);
-    ssl_set_hostname(&ssl, host);   /* SNI——Cloudflare 必需 */
-    /* ssl_set_dbg(&ssl, mb_ssl_debug, NULL);  排障时打开 */
+    /* 2026-12-10 实机（r22）：SDK 里 EAGAIN=35、EINPROGRESS=36；
+ * Sony 栈的非阻塞 connect 实际返回 **35 (EAGAIN)**。
+ * 之前只按 36 判断，于是 EAGAIN 被当成真失败直接放弃。两个都当"进行中"。 */
+#ifndef SYS_NET_EAGAIN
+#define SYS_NET_EAGAIN 35
+#endif
+#ifndef SYS_NET_EINPROGRESS
+#define SYS_NET_EINPROGRESS 36
+#endif
+    {
+        /* 2026-12-09 实机（r3）：本环境 socket 默认非阻塞，connect 正常返回
+         * EINPROGRESS(35)——这不是失败。要 select 等可写，再取 SO_ERROR。 */
+        int crc = connect(fd, (const struct sockaddr *)&serv_addr, sizeof serv_addr);
+        if (crc != 0) {
+            int e = (int)sys_net_errno;
+            if (e == SYS_NET_EAGAIN || e == SYS_NET_EINPROGRESS ||
+                e == 35 || e == 36) {
+                fd_set wfds;
+                struct timeval tv;
+                int ready, so_err = 0;
+                socklen_t elen = sizeof so_err;
 
-    deadline = (uint64_t)sysGetSystemTime() + MB_TLS_DEADLINE_US;
-    int ret;
-    while ((ret = ssl_handshake(&ssl)) != 0) {
+                FD_ZERO(&wfds);
+                FD_SET(fd, &wfds);
+                tv.tv_sec = 30; tv.tv_usec = 0;
+                ready = select(fd + 1, NULL, &wfds, NULL, &tv);
+                if (ready <= 0) {
+                    /* 超时也取一次 SO_ERROR：区分"连不上"与"等得不够久" */
+                    int late_err = 0; socklen_t late_len = sizeof late_err;
+                    getsockopt(fd, SOL_SOCKET, SO_ERROR, &late_err, &late_len);
+                    debug_log(DEBUG_LEVEL_ERROR,
+                              "mb: connect wait rc=%d errno=%d SO_ERROR=%d",
+                              ready, (int)sys_net_errno, late_err);
+                    goto cleanup;
+                }
+                debug_log(DEBUG_LEVEL_INFO, "mb: connect in progress (errno=%d), waiting writable", e);
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &elen);
+                if (so_err != 0) {
+                    debug_log(DEBUG_LEVEL_ERROR, "mb: connect SO_ERROR=%d", so_err);
+                    goto cleanup;
+                }
+            } else {
+                debug_log(DEBUG_LEVEL_ERROR, "mb: connect fail errno=%d", e);
+                goto cleanup;
+            }
+        }
+    }
+    debug_log(DEBUG_LEVEL_INFO, "mb: connected");
+    {
+        struct timeval tv;
+        tv.tv_sec = 60;   /* connect 成功后放宽，与 webMAN 一致 */
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    }
+    /* r27 定点：r25/r26 都停在上面那行之后、下面任何一行之前。
+     * 逐段落盘，把"握手挂死"切成可指认的几段。日志是直接写文件的
+     * （tlsprobe 阶段不在缓冲模式），所以停在哪个 step 就是死在哪。 */
+    debug_log(DEBUG_LEVEL_INFO, "mb: step drain begin");
+    amg_drain_pending();
+    debug_log(DEBUG_LEVEL_INFO, "mb: step drbg begin");
+    if (ctr_drbg_init(&mb_ctr_drbg, mb_entropy_func, NULL, NULL, 0) != 0) {
+        debug_log(DEBUG_LEVEL_ERROR, "mb: drbg init failed");
+        goto cleanup;
+    }
+    debug_log(DEBUG_LEVEL_INFO, "mb: step drbg ok, ssl_init begin");
+    if (ssl_init(&mb_ssl) != 0) {
+        debug_log(DEBUG_LEVEL_ERROR, "mb: ssl_init failed");
+        goto cleanup;
+    }
+    debug_log(DEBUG_LEVEL_INFO, "mb: step ssl_init ok");
+    ssl_set_endpoint(&mb_ssl, SSL_IS_CLIENT);
+    ssl_set_authmode(&mb_ssl, SSL_VERIFY_NONE);
+    ssl_set_rng(&mb_ssl, ctr_drbg_random, &mb_ctr_drbg);
+    ssl_set_bio(&mb_ssl, mb_bio_recv, &mb_bio_fd, mb_bio_send, &mb_bio_fd);
+    ssl_set_ciphersuites(&mb_ssl, mb_ciphers);
+    ssl_set_min_version(&mb_ssl, SSL_MAJOR_VERSION_3, SSL_MINOR_VERSION_3);
+    ssl_set_max_version(&mb_ssl, SSL_MAJOR_VERSION_3, SSL_MINOR_VERSION_3);
+    ssl_set_hostname(&mb_ssl, host);   /* SNI 必须 */
+    debug_log(DEBUG_LEVEL_INFO, "mb: step setup ok, handshake begin");
+
+    deadline = mb_now_us() + MB_TLS_DEADLINE_US;
+    /* r27：每轮记录 ret 与状态，观察是否在 WANT_READ 上空转、时间戳是否在走。
+     * 最多记 24 轮，避免刷爆日志。 */
+    int hs_iter = 0;
+    while ((ret = ssl_handshake(&mb_ssl)) != 0) {
         if (ret != POLARSSL_ERR_NET_WANT_READ &&
             ret != POLARSSL_ERR_NET_WANT_WRITE) {
+            debug_log(DEBUG_LEVEL_ERROR, "mb: handshake err 0x%x iter=%d",
+                      (unsigned)ret, hs_iter);
             goto cleanup;
         }
-        if ((uint64_t)sysGetSystemTime() > deadline) goto cleanup;
+        if (hs_iter < 24) {
+            debug_log(DEBUG_LEVEL_INFO,
+                      "mb: hs iter=%d ret=0x%x in_left=%u out_left=%u now=%u",
+                      hs_iter, (unsigned)ret,
+                      (unsigned)mb_ssl.in_left, (unsigned)mb_ssl.out_left,
+                      (unsigned)(mb_now_us() / 1000000ULL));
+        }
+        hs_iter++;
+        if (mb_now_us() > deadline) {
+            debug_log(DEBUG_LEVEL_ERROR, "mb: handshake timeout iter=%d", hs_iter);
+            goto cleanup;
+        }
     }
+    debug_log(DEBUG_LEVEL_INFO, "mb: TLS ok");
+    amg_drain_pending();
 
-    /* 手写 HTTP/1.1 GET */
-    char request[512];
-    int request_len = snprintf(request, sizeof request,
+    request_len = safe_snprintf(request, sizeof request,
         "GET %s HTTP/1.1\r\n"
         "Host: %s\r\n"
         "User-Agent: PS3_CD_Info_Plugin/1.0 (MusicBrainz)\r\n"
@@ -892,56 +1581,77 @@ static int mb_http_get(const char *host, const char *path, char *response,
         goto cleanup;
     }
 
-    size_t written = 0;
+    written = 0;
     while (written < (size_t)request_len) {
-        ret = ssl_write(&ssl, (unsigned char *)request + written,
+        ret = ssl_write(&mb_ssl, (unsigned char *)request + written,
                         (size_t)request_len - written);
         if (ret == POLARSSL_ERR_NET_WANT_READ ||
             ret == POLARSSL_ERR_NET_WANT_WRITE) {
-            if ((uint64_t)sysGetSystemTime() > deadline) goto cleanup;
+            if (mb_now_us() > deadline) goto cleanup;
             continue;
         }
         if (ret <= 0) goto cleanup;
         written += (size_t)ret;
     }
 
-    /* 读响应（头部+body），有界 */
-    unsigned char buf[1024];
     while (total < response_size - 1) {
-        ret = ssl_read(&ssl, buf, sizeof buf);
+        size_t room, chunk;
+        ret = ssl_read(&mb_ssl, rbuf, sizeof rbuf);
         if (ret == POLARSSL_ERR_NET_WANT_READ ||
             ret == POLARSSL_ERR_NET_WANT_WRITE) {
-            if ((uint64_t)sysGetSystemTime() > deadline) break;
+            if (mb_now_us() > deadline) break;
             continue;
         }
-        if (ret <= 0) break;   /* 0=对端关闭（Connection: close） */
-
-        size_t room = response_size - 1 - total;
-        size_t chunk = (size_t)ret < room ? (size_t)ret : room;
-        memcpy(response + total, buf, chunk);
+        if (ret == 0) break;                       /* EOF（Connection: close） */
+        /*
+         * r30：把"对端正常关闭"与"真错误"分开。
+         *
+         * r29 实测在读完 301 响应后收到 0xffff8780 = -0x7880
+         * = POLARSSL_ERR_SSL_PEER_CLOSE_NOTIFY（服务端 close_notify）。
+         * 那是 TLS 层的正常结束，我们却当成错误记了一行 ERROR，现场很容易
+         * 误判成握手失败。POLARSSL_ERR_SSL_CONN_EOF 同理。
+         * 注意：这类结束必须发生在"已经收到完整报文"之后——响应头里的
+         * Content-Length 由 mb_parse_status 之后的逻辑判断，这里只是不再
+         * 报 ERROR。若在零字节就收到 close_notify，total 仍为 0，
+         * 上层会看到 status<=0 并当失败处理。
+         */
+        if (ret == POLARSSL_ERR_SSL_PEER_CLOSE_NOTIFY ||
+            ret == POLARSSL_ERR_SSL_CONN_EOF) {
+            debug_log(DEBUG_LEVEL_INFO,
+                      "mb: peer closed (0x%x) after %d bytes", (unsigned)ret, (int)total);
+            break;
+        }
+        if (ret < 0) {                             /* 真错误：记下来再走 */
+            debug_log(DEBUG_LEVEL_ERROR, "mb: ssl_read err 0x%x", (unsigned)ret);
+            break;
+        }
+        room = response_size - 1 - total;
+        chunk = (size_t)ret < room ? (size_t)ret : room;
+        memcpy(response + total, rbuf, chunk);
         total += chunk;
-        if (chunk < (size_t)ret) break;   /* 缓冲满 */
+        if (chunk < (size_t)ret) break;
     }
     response[total] = '\0';
 
-    if (sscanf(response, "HTTP/%*u.%*u %d", &status_code) != 1) {
-        status_code = -1;
-    }
+    status_code = mb_parse_status(response);
     *total_out = total;
     result = 0;
 
 cleanup:
-    ssl_free(&ssl);
-    ctr_drbg_free(&ctr_drbg);
-    if (fd >= 0) close(fd);
+    /* 用 socketclose 收尾（M3 的挂死是对 newlib close() 的实证，不是 socketclose）；
+     * 失败路径上 socket 已不可用时直接跳过。 */
+    if (fd >= 0) { socketclose(fd); fd = -1; }
+    ssl_free(&mb_ssl);
+    ctr_drbg_free(&mb_ctr_drbg);
+    debug_log(DEBUG_LEVEL_INFO, "mb: done status=%d bytes=%d",
+              status_code, (int)total);
     if (result != 0) {
         response[0] = '\0';
         *total_out = 0;
-        return (status_code >= 100) ? status_code : -1;
+        return -1;
     }
     return status_code;
 }
-
 #else /* HOST_TEST */
 
 /*
@@ -975,7 +1685,29 @@ static int toc_query_track_count(const char *toc_query) {
     return (int)tracks;
 }
 
-int mb_query(const char *discid_str, const char *toc_query, CDInfo *out) {
+/*
+ * mb_query 是不可重入的：内部共享全局 response[128KB]、limit 时间戳、
+ * LRU 缓存与负缓存。当前唯一调用方是 amg_server 的监听线程；锁留着是因为
+ * 这些状态一旦被第二条线程碰到就是覆盖式错乱（曾经的 prefetch worker 就是
+ * 第二条线程，现已随 hook 一起移除），加锁的成本远低于重新排查一次。
+ *
+ * 串行化用"带睡眠的自旋"：被挡的一方每 1ms 让一次 CPU（syscall 141），
+ * 因为持锁侧会做 1.1 秒限流和秒级网络 IO，裸转在双线程 PPU 上纯浪费。
+ */
+static volatile int mb_busy = 0;
+
+static void mb_lock(void) {
+    while (__sync_lock_test_and_set(&mb_busy, 1)) {
+        while (mb_busy) mb_sleep_us(1000);
+    }
+}
+
+static void mb_unlock(void) {
+    __sync_lock_release(&mb_busy);
+}
+
+static int mb_query_locked(const char *discid_str, const char *toc_query,
+                           CDInfo *out, const char *mb_discid) {
     if (!discid_str || !discid_str[0] || !out) return -1;
     if (mb_http_init() < 0) return -1;
 
@@ -996,15 +1728,27 @@ int mb_query(const char *discid_str, const char *toc_query, CDInfo *out) {
      * （22 个 release 全部展开），而曲目详情通过请求 2 按 mbid 精确
      * 获取（单个 release ~40KB），彻底消除截断。
      */
-    char path[1300];
+    /* static：mb_query_locked 仅 worker 单线程经 mb_lock 调用（第七轮栈死因） */
+    static char path[1300];
     int path_length;
     if (toc_query && toc_query[0]) {
-        path_length = snprintf(path, sizeof(path),
-                "/ws/2/discid/-?fmt=json&inc=genres&cdstubs=no&toc=%s",
+        /* fuzzy TOC：MusicBrainz 支持 /ws/2/discid/-?toc=... */
+        /* inc 加 release-groups：响应里每个 release 带 release-group.id，
+         * 供封面优先走 /release-group/<id>/front（跨地区统一封面）。
+         * 实测只增几个字节，仍在 RESPONSE_SIZE 内。 */
+        path_length = safe_snprintf(path, sizeof(path),
+                "/ws/2/discid/-?fmt=json&inc=genres+release-groups&cdstubs=no&toc=%s",
                 toc_query);
+    } else if (mb_discid && mb_discid[0]) {
+        /* 标准 DiscID：28 字符 MusicBrainz 格式（对标 libdiscid）。
+         * 原先这里传 FreeDB 8 位 hex，API 一律回 "Invalid discid"。 */
+        path_length = safe_snprintf(path, sizeof(path),
+                "/ws/2/discid/%s?fmt=json&inc=release-groups&cdstubs=no",
+                mb_discid);
     } else {
-        path_length = snprintf(path, sizeof(path),
-                "/ws/2/discid/%s?fmt=json&cdstubs=no",
+        /* 兼容旧调用：仍用 discid_str（若它是 FreeDB hex 会被 API 拒绝） */
+        path_length = safe_snprintf(path, sizeof(path),
+                "/ws/2/discid/%s?fmt=json&inc=release-groups&cdstubs=no",
                 discid_str);
     }
     if (path_length < 0 || (size_t)path_length >= sizeof(path)) return -1;
@@ -1025,7 +1769,7 @@ int mb_query(const char *discid_str, const char *toc_query, CDInfo *out) {
          status_code == MB_HTTP_SERVICE_UNAVAILABLE && retry < 2;
          retry++) {
         mb_sleep_us(2 * 1000 * 1000);
-        last_request_us = sysGetSystemTime();
+        last_request_us = mb_now_us();
         status_code = mb_http_get(MB_HOST, path, response, sizeof(response), &total);
     }
 
@@ -1054,9 +1798,19 @@ int mb_query(const char *discid_str, const char *toc_query, CDInfo *out) {
     const char *release_block = json_pick_release(body,
                                                   toc_query_track_count(toc_query));
     char picked_mbid[40] = {0};
+    char picked_rgid[40] = {0};
     if (release_block) {
         json_get_release_str(release_block, "id", picked_mbid,
                              sizeof(picked_mbid));
+        /* 请求 1 带 inc=release-groups，这里一次取出 group UUID。
+         * 这一步零新增请求：同一响应体白捡的字段。 */
+        json_get_release_group_id(release_block, picked_rgid,
+                                  sizeof(picked_rgid));
+        /* 套件信息：请求 1 的响应已含 media[]（inc=release-groups 时白捡），
+         * 请求 2 的 inc=artist-credits+recordings+genres 不含 media，
+         * 所以必须在这里解析。out 在步骤 2 不会被 memset，字段能保留。 */
+        json_get_disc_info(release_block, mb_discid,
+                           &out->disc_count, &out->disc_number);
     }
     if (!release_block || !picked_mbid[0]) {
         /* 200 但没有 releases/选不出：这张盘确实无元数据，进负缓存 */
@@ -1070,7 +1824,7 @@ int mb_query(const char *discid_str, const char *toc_query, CDInfo *out) {
      */
     mb_throttle();
     char path2[256];
-    path_length = snprintf(path2, sizeof(path2),
+    path_length = safe_snprintf(path2, sizeof(path2),
                            "/ws/2/release/%s?fmt=json&inc=artist-credits+recordings+genres",
                            picked_mbid);
     if (path_length < 0 || (size_t)path_length >= sizeof(path2)) return -1;
@@ -1080,7 +1834,7 @@ int mb_query(const char *discid_str, const char *toc_query, CDInfo *out) {
          status_code == MB_HTTP_SERVICE_UNAVAILABLE && retry < 2;
          retry++) {
         mb_sleep_us(2 * 1000 * 1000);
-        last_request_us = sysGetSystemTime();
+        last_request_us = mb_now_us();
         status_code = mb_http_get(MB_HOST, path2, response, sizeof(response), &total);
     }
     if (status_code != MB_HTTP_OK) return -1;   /* 刚选中的 release 突然不可用：按失败处理 */
@@ -1101,13 +1855,16 @@ int mb_query(const char *discid_str, const char *toc_query, CDInfo *out) {
 
         json_get_release_str(release_block, "title", out->album, MAX_STR_LEN);
         json_get_release_genre(release_block, out->genre, MAX_STR_LEN);
-        /* release UUID：封面下载（Cover Art Archive）必需 */
+        /* release UUID：封面下载（Cover Art Archive）回退路径用 */
         json_get_release_str(release_block, "id", out->mbid, sizeof(out->mbid));
+        /* release-group UUID：封面优先路径，跨地区统一（步骤 1 白捡） */
+        if (picked_rgid[0]) memcpy(out->rgid, picked_rgid, sizeof(out->rgid));
         /* 发行日期：槽位 22 要求完整 "YYYY-MM-DD"（缺省补 01） */
         json_get_release_str(release_block, "date", out->release_date,
                              sizeof(out->release_date));
         normalize_release_date(out->release_date, sizeof(out->release_date));
-        if (json_get_tracks_from_release(release_block, out) < 0) {
+        /* 按第一步解析出的碟号取对应 media 的曲目（多碟套装插入非第1碟时必需） */
+        if (json_get_tracks_from_release(release_block, out, out->disc_number) < 0) {
             json_get_tracks(body, out);   /* 兜底：release 被截断时 */
         }
 
@@ -1127,6 +1884,17 @@ int mb_query(const char *discid_str, const char *toc_query, CDInfo *out) {
     return 0;
 }
 
+/* 对外入口：串行化 + 转发。所有 return 路径都在 wrapper 里统一解锁。 */
+int mb_query(const char *discid_str, const char *toc_query, CDInfo *out,
+             const char *mb_discid) {
+    int rc;
+
+    mb_lock();
+    rc = mb_query_locked(discid_str, toc_query, out, mb_discid);
+    mb_unlock();
+    return rc;
+}
+
 void cdinfo_to_amg_album(const CDInfo *info, AmgAlbum *album, AmgTrack *tracks) {
     if (!info || !album || !tracks) return;
 
@@ -1136,9 +1904,19 @@ void cdinfo_to_amg_album(const CDInfo *info, AmgAlbum *album, AmgTrack *tracks) 
     album->trackCount = info->track_count;
     album->releaseDate = info->release_date[0] ? info->release_date : "";
     album->totalDuration = info->total_duration;
-    /* MBID 就绪说明封面可从 CAA 下载 → 填图像引用槽，触发 XMB 的 BIN 取图；
-     * 置 0 即回到无封面行为（真机异常时的快速回退开关）。 */
-    album->coverRefId = info->mbid[0] ? 90001 : 0;
+    album->discCount  = info->disc_count;
+    album->discNumber = info->disc_number;
+    /*
+     * 封面引用槽（10/16/17/24）跟 AMG_ENABLE_COVER 走：
+     * 关（默认）时置 0 —— 整条 BIN 取图链路零真机，先只跑文字信息；
+     * 开了才让 mbid 生效，触发 XMB 二次取图。判据放在这里而不是调用方，
+     * 避免"转换器填了、调用方又抹掉"两处真相。
+     */
+#if AMG_ENABLE_COVER
+    album->coverRefId = (info->rgid[0] || info->mbid[0]) ? 90001 : 0;
+#else
+    album->coverRefId = 0;
+#endif
 
     for (int i = 0; i < info->track_count && i < MAX_TRACKS; i++) {
         tracks[i].title = info->tracks[i];
@@ -1156,6 +1934,75 @@ void cdinfo_to_amg_album(const CDInfo *info, AmgAlbum *album, AmgTrack *tracks) 
  * 查询词 URL 编码：空格 -> '+'，字母数字与 -._~ 保留，其余按 %XX。
  * iTunes 的 Search API 只需这一种编码。
  */
+static int cover_copy_jpeg(char *http, size_t total, unsigned char *buf, int cap, int *out_len);
+#include "debug.h"
+
+#ifdef HOST_TEST
+/*
+ * r41：宿主機构建没有日志实现。封面链里加了若干 INFO 诊断，不想为此给每个
+ * 宿主機测试目标都链一个日志桩，这里直接空操作。真机路径不受影响。
+ */
+#define debug_log(...) ((void)0)
+#endif
+
+
+/* HTTP 状态码（原先取自 libhttp 头，现已移除系统 HTTP 栈） */
+
+/* Cover Art Archive（front-250 会 307 到 archive.org，见 mb_fetch_cover） */
+
+/* TLS/超时策略已移入 cellHttp 模块（mb_http_init 的 Conn/Send/Recv 15s） */
+
+
+
+/* r12：真机实证 sysGetSystemTime 首次调用即挂（r7b/r8 死窗分析：死点在
+ * throttle，socket 从未执行过）；sys_timer_usleep 在开机路径从未跑过
+ * （watch 线程未启用），属未证实原语。时间源改读 timebase 寄存器——
+ * 纯 CPU 指令零 syscall；睡眠改 select(0)——本环境每轮 drain 都在用、
+ * 实证可用。 */
+static uint64_t mb_now_us(void) {
+#ifdef HOST_TEST
+    return host_now_us();
+#else
+    uint64_t tb;
+    __asm__ __volatile__("mfspr %0, 268" : "=r"(tb));
+    return tb >> 6;   /* Cell PPU timebase = 64MHz → 微秒 */
+#endif
+}
+
+#ifdef HOST_TEST
+/* 宿主机：last_resp_N.txt 落盘由测试进程负责，这里空实现 */
+static void debug_dump_response(const char *tag, const char *resp, size_t total) {
+    (void)tag; (void)resp; (void)total;
+}
+#else
+static void debug_dump_response(const char *tag, const char *resp, size_t total) {
+    if (debug_get_level() < DEBUG_LEVEL_VERBOSE) return;
+
+    char fn[80];
+    safe_snprintf(fn, sizeof(fn), "/dev_hdd0/tmp/mb_resp_%s.txt", tag);
+    int fd;
+    if (sysLv2FsOpen(fn, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, &fd, 0666, NULL, 0) != 0)
+        return;
+    uint64_t written;
+    sysLv2FsWrite(fd, resp, total, &written);
+    sysLv2FsClose(fd);
+}
+#endif /* HOST_TEST */
+
+/* 找最后一次出现的 needle——经代理的响应含双 HTTP 头（代理的
+ * CONNECT 应答 + 真响应），body 切分必须取最后一个 \r\n\r\n，
+ * 否则会把第二个 HTTP 头当成 JPEG 数据开头。 */
+static char *find_last(const char *hay, const char *needle) {
+    char *p = NULL;
+    const char *q = hay;
+    while ((q = strstr(q, needle)) != NULL) {
+        p = (char *)q;
+        q++;
+    }
+    return p;
+}
+
+#if AMG_ENABLE_COVER || defined(HOST_TEST)
 static void url_encode_term(const char *src, char *dst, size_t dst_size) {
     static const char hex[] = "0123456789ABCDEF";
     size_t o = 0;
@@ -1179,21 +2026,9 @@ static void url_encode_term(const char *src, char *dst, size_t dst_size) {
 
 /*
  * 回退源：iTunes Search API（无需 key，mzstatic CDN 国内可达）。
- * artist+album 搜索专辑，取首个结果的 artworkUrl100 并升到 600x600。
+ * artist+album 搜索专辑，取首个结果的 artworkUrl100 并升到 250x250。
  */
 
-/* 找最后一次出现的 needle——经代理的响应含双 HTTP 头（代理的
- * CONNECT 应答 + 真响应），body 切分必须取最后一个 \r\n\r\n，
- * 否则会把第二个 HTTP 头当成 JPEG 数据开头。 */
-static char *find_last(const char *hay, const char *needle) {
-    char *p = NULL;
-    const char *q = hay;
-    while ((q = strstr(q, needle)) != NULL) {
-        p = (char *)q;
-        q++;
-    }
-    return p;
-}
 
 static char cover_http_buf[COVER_HTTP_BUF_SIZE];  /* 封面两源共用（worker 串行） */
 
@@ -1202,25 +2037,84 @@ static char cover_http_buf[COVER_HTTP_BUF_SIZE];  /* 封面两源共用（worker
  * /dev_hdd0/tmp/ 下的原始样本是定位协议问题的关键。响应缓冲 RESPONSE_SIZE
  * 为 128KB，足以容纳单条 release 详情，直接全量落盘——采样会丢掉中段，
  * 恰好是定位 JSON 截断/字段错位时最需要看的部分。 */
-#ifdef HOST_TEST
-/* 宿主机：last_resp_N.txt 落盘由测试进程负责，这里空实现 */
-static void debug_dump_response(const char *tag, const char *resp, size_t total) {
-    (void)tag; (void)resp; (void)total;
-}
-#else
-static void debug_dump_response(const char *tag, const char *resp, size_t total) {
-    if (debug_get_level() < DEBUG_LEVEL_VERBOSE) return;
 
-    char fn[80];
-    snprintf(fn, sizeof(fn), "/dev_hdd0/tmp/mb_resp_%s.txt", tag);
-    int fd;
-    if (sysFsOpen(fn, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, &fd, NULL, 0) != 0)
-        return;
-    uint64_t written;
-    sysFsWrite(fd, resp, total, &written);
-    sysFsClose(fd);
+/* Zero-libc official builds have no strncasecmp; keep a bounded local one. */
+static int cover_ci_prefix(const char *line, size_t len, const char *name) {
+    size_t i = 0;
+    while (name[i]) {
+        char a, b;
+        if (i >= len) return 0;
+        a = line[i]; b = name[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+        i++;
+    }
+    return 1;
 }
-#endif /* HOST_TEST */
+
+/* Binary-safe: only scan headers, never search inside JPEG bytes. */
+static int cover_copy_jpeg(char *http, size_t total, unsigned char *buf,
+                           int cap, int *out_len) {
+    size_t start = 0, end, body, n, i;
+    if (out_len) *out_len = 0;
+    if (!http || !buf || cap <= 0 || !out_len) return -1;
+    for (;;) {
+        for (end = start; end + 3 < total; ++end)
+            if (memcmp(http + end, "\r\n\r\n", 4) == 0) break;
+        if (end + 3 >= total) return -1;
+        body = end + 4;
+        /* Accept a proxy CONNECT header followed by the origin HTTP header. */
+        if (body + 5 <= total && memcmp(http + body, "HTTP/", 5) == 0) {
+            start = body;
+            continue;
+        }
+        break;
+    }
+    n = total - body;
+    if (n < 4 || n > (size_t)cap) return -1;
+    for (i = start; i < end;) {
+        size_t line = i;
+        while (i < end && http[i] != '\r') ++i;
+        if (cover_ci_prefix(http + line, i - line, "Transfer-Encoding:"))
+            return -1; /* Chunk decoding is not implemented: fail closed. */
+        if (cover_ci_prefix(http + line, i - line, "Content-Length:")) {
+            size_t value = 0, j = line + 15;
+            while (j < i && (http[j] == ' ' || http[j] == '\t')) ++j;
+            if (j == i) return -1;
+            for (; j < i; ++j) {
+                unsigned digit = (unsigned)(http[j] - '0');
+                if (digit > 9) return -1;
+                if (value > (size_t)cap / 10) return -1;
+                value = value * 10 + digit;
+                if (value > (size_t)cap) return -1;
+            }
+            if (value != n) return -1;   /* truncated or padded body */
+        }
+        i += 2;
+    }
+    if ((unsigned char)http[body] != 0xff || (unsigned char)http[body + 1] != 0xd8)
+        return -1;
+    /* Allow at most two trailing bytes after the JPEG EOI marker. */
+    if (!((total >= 2 && (unsigned char)http[total - 1] == 0xd9 &&
+           (unsigned char)http[total - 2] == 0xff) ||
+          (total >= 3 && (unsigned char)http[total - 2] == 0xd9 &&
+           (unsigned char)http[total - 3] == 0xff) ||
+          (total >= 4 && (unsigned char)http[total - 3] == 0xd9 &&
+           (unsigned char)http[total - 4] == 0xff))) return -1;
+    memcpy(buf, http + body, n);
+    *out_len = (int)n;
+    return 0;
+}
+
+/* r37 封面诊断：最后成功/失败的那一跳与状态码，供上层日志区分失败原因。 */
+static int mb_cover_diag = 0;
+/* r41：是哪个源、哪一步失败的。CAA 用 hop 表达，iTunes 没有 hop 概念，
+ * 只靠 hop/status 分不清"搜索失败"还是"取图失败"，所以单记一个名字。 */
+static const char *mb_cover_where = "none";
+
+int mb_cover_last_status(void) { return mb_cover_diag; }
+const char *mb_cover_last_where(void) { return mb_cover_where; }
 
 static int fetch_cover_itunes(const CDInfo *info,
                               unsigned char *buf, int cap, int *out_len) {
@@ -1231,29 +2125,37 @@ static int fetch_cover_itunes(const CDInfo *info,
     char term[256];
     {
         char raw[MAX_STR_LEN + MAX_STR_LEN + 2];
-        snprintf(raw, sizeof(raw), "%s %s", info->artist, info->album);
+        safe_snprintf(raw, sizeof(raw), "%s %s", info->artist, info->album);
         url_encode_term(raw, term, sizeof(term));
     }
 
     char path[320];
-    int path_len = snprintf(path, sizeof(path),
+    int path_len = safe_snprintf(path, sizeof(path),
                             "/search?term=%s&entity=album&limit=1", term);
     if (path_len < 0 || (size_t)path_len >= sizeof(path)) return -1;
 
     size_t total = 0;
     int status_code = mb_http_get("itunes.apple.com", path, http_buf,
-                                  sizeof(http_buf), &total);
+                                  sizeof(cover_http_buf), &total);
+    mb_cover_where = "itunes-search";
+    mb_cover_diag = status_code;
     if (status_code != MB_HTTP_OK) return -1;
 
-    /* artworkUrl100 是模板 URL，把尺寸段换成 600x600 提高清晰度 */
+    /* artworkUrl100 是模板 URL，把尺寸段换成 250x250 提高清晰度 */
     const char *url_v = json_find_value(http_buf, "artworkUrl100");
-    if (!url_v || *url_v != '"') return -1;
+    if (!url_v || *url_v != '"') {
+        mb_cover_where = "itunes-no-artwork";
+        return -1;
+    }
 
     char art[512];   /* artworkUrl100 实测 ~137 字符，MAX_STR_LEN(128) 会截断 */
-    if (json_copy_string(url_v, art, sizeof(art)) != 0) return -1;
+    if (json_copy_string(url_v, art, sizeof(art)) != 0) {
+        mb_cover_where = "itunes-artwork-parse";
+        return -1;
+    }
 
     char *size_seg = strstr(art, "100x100bb");
-    if (size_seg) memcpy(size_seg, "600x600bb", 9);
+    if (size_seg) memcpy(size_seg, "250x250bb", 9);
 
     /* 拆 https://host/path */
     const char *hp = art;
@@ -1267,154 +2169,72 @@ static int fetch_cover_itunes(const CDInfo *info,
     memcpy(host, hp, (size_t)(slash - hp));
     host[slash - hp] = '\0';
 
-    status_code = mb_http_get(host, slash, http_buf, sizeof(http_buf), &total);
+    status_code = mb_http_get(host, slash, http_buf, sizeof(cover_http_buf), &total);
+    mb_cover_where = "itunes-image";
+    mb_cover_diag = status_code;
     if (status_code != MB_HTTP_OK) return -1;
 
-    char *body = find_last(http_buf, "\r\n\r\n");
-    if (!body) return -1;
-    body += 4;
-
-    int jpeg_len = (int)(total - (size_t)(body - http_buf));
-    if (jpeg_len <= 0 || jpeg_len > cap) return -1;
-    if (jpeg_len < 3 || body[0] != (char)0xFF || body[1] != (char)0xD8) {
-        return -1;   /* SOI 校验：防拿错内容 */
-    }
-
-    memcpy(buf, body, (size_t)jpeg_len);
-    *out_len = jpeg_len;
-    return 0;
-}
-
-/*
- * CAA 的 front-250 经 307/302 跳到 archive.org 存储节点，mb_http_get
- * 不跟随重定向，这里手动跟随（最多 3 跳）。
- * 不调 mb_throttle：CAA/archive.org 不受 MB API 的 1 req/s 约束，
- * 每跳都等 1.1 秒会白耗 3 秒以上。
- * 非重定向状态码或没有 Location 头时，直接把当前响应当作最终结果处理。
- */
-static int fetch_cover_caa(const char *mbid, unsigned char *buf, int cap, int *out_len) {
-    char *http_buf = cover_http_buf;
-
-    if (!mbid || !mbid[0] || !buf || cap <= 0 || !out_len) return -1;
-    if (mb_http_init() < 0) return -1;
-
-    char path[96];
-    int path_length = snprintf(path, sizeof(path),
-                               "/release/%s/front-250", mbid);
-    if (path_length < 0 || (size_t)path_length >= sizeof(path)) return -1;
-
-    size_t total = 0;
-    int status_code = mb_http_get(MB_CAA_HOST, path, http_buf,
-                                  sizeof(http_buf), &total);
-    *out_len = 0;
-
-    char location[320];
-    if (status_code == 301 || status_code == 302 ||
-        status_code == 307 || status_code == 308) {
-        /* 从响应头抠 Location */
-        char *header_end = strstr(http_buf, "\r\n\r\n");
-        if (header_end) {
-            char *loc = strstr(http_buf, "Location: ");
-            if (!loc) loc = strstr(http_buf, "location: ");
-            if (loc && loc < header_end) {
-                loc += strlen("Location: ");
-                size_t i = 0;
-                while (loc[i] && loc[i] != '\r' && loc[i] != '\n' &&
-                       i < sizeof(location) - 1) {
-                    location[i] = loc[i];
-                    i++;
-                }
-                location[i] = '\0';
-            }
-        }
-    }
-
-    /*
-     * 重定向链：CAA 307 -> archive.org/download -> 302 -> us.archive.org
-     * 存储节点，需要跟随两次。循环处理（上限 3 跳，防循环）。
-     */
-    int redirects = 0;
-    while ((status_code == 301 || status_code == 302 ||
-            status_code == 307 || status_code == 308) && redirects < 3) {
-        redirects++;
-        const char *hp = location;
-        if (strncmp(hp, "https://", 8) == 0) hp += 8;
-        else if (strncmp(hp, "http://", 7) == 0) hp += 7;
-        else return -1;
-
-        char host[96];
-        const char *slash = strchr(hp, '/');
-        if (!slash || (size_t)(slash - hp) >= sizeof(host)) return -1;
-        memcpy(host, hp, (size_t)(slash - hp));
-        host[slash - hp] = '\0';
-
-        status_code = mb_http_get(host, slash, http_buf,
-                                  sizeof(http_buf), &total);
-        *out_len = 0;
-
-        /* 供下一跳解析 Location */
-        char *he2 = strstr(http_buf, "\r\n\r\n");
-        char *loc2 = (he2) ? strstr(http_buf, "Location: ") : NULL;
-        if (!loc2) loc2 = strstr(http_buf, "location: ");
-        if (loc2 && he2 && loc2 < he2) {
-            loc2 += strlen("Location: ");
-            size_t i = 0;
-            while (loc2[i] && loc2[i] != '\r' && loc2[i] != '\n' &&
-                   i < sizeof(location) - 1) {
-                location[i] = loc2[i];
-                i++;
-            }
-            location[i] = '\0';
-        } else {
-            break;   /* 无 Location：当前响应即最终结果 */
-        }
-    }
-
-    /* 非 200 视为无封面（404 = 该 release 没有 coverart） */
-    if (status_code != MB_HTTP_OK) return -1;
-
-    char *body = find_last(http_buf, "\r\n\r\n");
-    if (!body) return -1;
-    body += 4;
-
-    int jpeg_len = (int)(total - (size_t)(body - http_buf));
-    if (jpeg_len <= 0 || jpeg_len > cap) return -1;
-
-    /* 校验 JPEG magic（防拿错内容） */
-    if (jpeg_len < 3 || body[0] != (char)0xFF || body[1] != (char)0xD8) {
+    if (cover_copy_jpeg(http_buf, total, buf, cap, out_len) != 0) {
+        mb_cover_where = "itunes-jpeg";
         return -1;
     }
-
-    memcpy(buf, body, (size_t)jpeg_len);
-    *out_len = jpeg_len;
+    mb_cover_where = "itunes-ok";
     return 0;
 }
 
+
 /*
- * 封面链式回退：CAA（官方数据，但 archive.org 存储节点在国内网络常不可达）
- * -> iTunes Search（mzstatic CDN，无需 key）。
+ * 封面链式回退：
+ *   1) CAA /release-group/<rgid>/front-250 —— 整张专辑的代表封面，跨地区
+ *      统一，不会取到带日文侧标/格莱美贴纸的压盘版（TPAB 实测：同一
+ *      DiscID 下 6 个 release，group 封面干净、release 封面因地区而异）。
+ *   2) CAA /release/<mbid>/front-250 —— 老路径，group 无封面时回退。
+ *   3) iTunes Search（mzstatic CDN，无需 key）—— archive.org 不可达时兜底。
+ * CAA 两源都会 307 到 archive.org，国内网络常不稳，故整条链做两轮。
  */
+/*
+ * r41：CAA 是否已被判定为"本机不可达"。
+ *
+ * r40 实测：coverartarchive.org 第一跳 TLS 正常（307），但第二跳
+ * archive.org（207.241.224.2）从这台 PS3 connect 超时、SO_ERROR=0，
+ * 两次一致——是网络可达性问题。可 CAA 每跳都要先耗掉一个 connect 超时
+ * 窗口，若每次刷新都先走一遍死路，文字刷新会被拖慢几十秒。
+ *
+ * 所以保留"CAA 优先"这个既有契约（宿主机 cover_pipeline 断言的就是它），
+ * 但一旦观测到 CAA 出现传输级失败（status < 0），就把 iTunes 提到前面，
+ * 本会话后续刷新不再重走死路。换到能通 archive.org 的网络时，
+ * 进程重启后 caa_unreachable 归零，CAA 自然又回到首位。
+ *
+ * cdinfo_coverprobe 探针在开机时会先跑一次，正好起到"探测并把选择定下来"
+ * 的作用，于是第一次真正刷新就已经走对路径。
+ */
+
 int mb_fetch_cover(const CDInfo *info, unsigned char *buf, int cap, int *out_len) {
+    if (out_len) *out_len = 0;
     if (!info || !buf || cap <= 0 || !out_len) return -1;
 
     /*
-     * 网络瞬态（代理节点闪断、CDN 间歇 5xx）实测约一半概率失败且重试即
-     * 成功——整条链做两轮，轮间隔 2 秒。
+     * r57：封面源只保留 iTunes。
+     *
+     * Cover Art Archive 链路（coverartarchive.org → archive.org →
+     * ia*.us.archive.org）在实测网络下第二跳就连不上，
+     * 而且它只认 ECDSA、每次还要先耗一个 connect 超时。
+     * 反复实测后取消该路径：iTunes Search API + mzstatic CDN
+     * 在 r41/r45/r55 多轮实机上稳定拿到 21567 B JPEG。
+     *
+     * 网络瞬时性故障仍然普遍，所以保留两轮重试，中间等 2 秒。
      */
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (attempt > 0) {
-            mb_sleep_us(2 * 1000 * 1000);
-        }
+        if (attempt > 0) mb_sleep_us(2 * 1000 * 1000);
 
-        if (info->mbid[0] &&
-            fetch_cover_caa(info->mbid, buf, cap, out_len) == 0) {
-            return 0;
-        }
-
-        /* CAA 失败的日志由调用方（worker）统一输出 */
+        debug_log(DEBUG_LEVEL_INFO, "cover: try itunes (attempt %d)", attempt);
         if (fetch_cover_itunes(info, buf, cap, out_len) == 0) {
+            debug_log(DEBUG_LEVEL_INFO, "cover: itunes OK %d bytes", *out_len);
             return 0;
         }
+        debug_log(DEBUG_LEVEL_INFO, "cover: itunes failed (where=%s status=0x%x)",
+                  mb_cover_last_where(), (unsigned)mb_cover_last_status());
     }
     return -1;
 }
+#endif /* AMG_ENABLE_COVER || defined(HOST_TEST) */

@@ -1,386 +1,385 @@
 # PS3 CD Info Plugin
 
-一个 PS3 SPRX 插件，让 XMB 显示**音频 CD 的完整信息**——艺术家、专辑名、流派、发行日期、每轨时长，以及**专辑封面**。
-
-XMB 本身有一套在线 CD 信息协议，但其服务器（`dmr.allmusic.com` 的 AMG 服务）早已停运，今天真机插 CD 只能看到 "Track 1"、"Track 2"。本插件 hook XMB 的网络层，用 MusicBrainz 的开放数据**重建**这套协议的响应。
-
-> **当前状态（先读这一段）**
+> **状态（2026-12-11，r48 收尾）**：XMB 显示 CD 信息（专辑/艺术家/曲目）已在 r36 实机确认；
+> 封面可下载（21567 B JPEG），BIN 取图应答格式已验证正确。
+> **唯一未达成**：封面经 XMB 上屏——这台 PS3 的 XMB 在干净状态下按 △ 不发起 AMG 查询，
+> 插件侧所有可解释路径已逐轮排除，详见
+> [docs/2026-12-11-项目总览与最终结论.md](docs/2026-12-11-项目总览与最终结论.md)。
 >
-> 构建链、PRX 格式、SELF 容器都已打通并本地验证；插件能**被 Cobra 加载、在 VSH 里常驻、XMB 不崩**。
-> 写内存的死结有了新突破口：**默认改为 OPD 劫持**——只改函数描述符的第 0 个字（vsh 的 RW 数据段），
-> 一个字节都不碰只读 `.text`；OPD 写不进去、且入口序言逐字匹配时才回退旧的序言补丁。
-> 但这一版**仍未上机**：CD 信息与封面一次都没有真正显示过。
-> 固件侧的逆向结论（通知链路、数据层、封面约束）见 [`docs/FIRMWARE_4.91_CDINFO_RE.md`](docs/FIRMWARE_4.91_CDINFO_RE.md)。
+> 正式发布：**v0.0.4**，`build/ps3_cd_info_plugin.sprx`（356,112 B，**不含封面**）。
+> 注意：构建不可字节复现（同尺寸、md5 会变），比对请用大小与行为日志。
+>
+> 构建：`tools/build_plugin_official.ps1`（发布档：不带 `-EnableCover`）
+> （Sony 官方 SDK 4.75；构建前需设 `TMPDIR`/`TMP`/`TEMP`，否则 `ppu-lv2-gcc` 静默 exit=3）
 
-| 项 | 状态 |
+
+[中文](#中文) | [English](#english)
+
+---
+
+## 中文
+
+### 这是什么
+
+一个 PS3 SPRX 插件，让 XMB 重新显示音频 CD 的**艺术家、专辑名、流派、曲目**，并为未来的封面链路保留完整数据结构。
+
+XMB 自带一套在线 CD 信息协议，但其服务器（`dmr.allmusic.com` 的 AMG 服务）早已停运，今天的真机插 CD 只能看到 "Track 1"、"Track 2"。插件的做法与"拦截网络请求"**不同**：它在本机起一个应答服务，然后只把固件模块 `x3_amgsdk` 里的**两个数据常量**改成指向本机——端口 80 改为 8790、主机名改为 `127.0.0.1`。固件照常发它自己的请求，照常解析回包，显示完全是原生的。
+
+| 项目 | 状态 |
 | --- | --- |
-| 产物 | `ps3_cd_info_plugin.sprx`（约 761KB） |
-| 模块名 / 版本 | `ps3_cd_info` / 0.13（SELF attr `0x8000`） |
-| 目标固件 | **4.91 系（含 4.92 / 4.93 同版 vsh）**；其它固件会被自检拒装 |
-| 运行环境 | Cobra 系 CFW（Evilnat 等）；PS3HEN 未验证 |
-| 构建链 | PS3DK v0.31.0（gcc16 + `prx-gen` + `fSELF`） |
-| 数据源 | musicbrainz.org（元数据）、coverartarchive.org（封面） |
-| 传输 | HTTPS / TLS 1.2，静态链接裁剪版 PolarSSL 1.3.9 |
+| 产物 | `build/ps3_cd_info_plugin.sprx`（356,112 B，v0.0.4，无封面） |
+| 工具链 | Sony 官方 SDK 4.75，Windows PowerShell 构建；不再使用 PSL1GHT / Docker |
+| 数据源 | musicbrainz.org（元数据）；封面只走 iTunes（Search API + mzstatic CDN） |
+| 传输 | 裁剪版 PolarSSL 1.3.9；本地应答为纯 HTTP，监听 127.0.0.1:8790 |
+| 固件改动 | 两处**数据**补丁，非代码 hook；需持久 opt-in 文件 |
+| 真机测试 | 已验证 TOC→DiscID→MB→AMG→**XMB 显示封面以外的全链**（r36 XMB 已显示专辑/艺术家/曲目）；封面下载与 BIN 应答格式已验证，仅封面上屏未达成 |
 
----
-
-## 现在能做什么、不能做什么
-
-**已经具备（编译层已验证）**
-
-- 生成官方格式 PRX（`e_type=0xffa4`）、合法 SELF 容器，`prx-gen check` 通过，编译 0 warning；
-- 以 VSH 插件方式被 Cobra 加载、`module_start` 起独立 worker 线程（带 TLS，不碰裸线程 4KB 栈）、`syscall 41` 退出 loader 线程、常驻；
-- 只读自检：解析 `recv_stub`/`send_stub` → OPD → 真函数入口，确认函数体含 `li r11,707` / `710` + `sc`（不对就拒装），再逐字比对入口前 6 条序言（不符只禁用 `.text` 回退）；
-- 写原语自检：先往插件自己 `.text` 的 canary 写两个 pattern，两档各验一次，判定并打印可用档位；
-- **OPD 劫持**（默认装法）：只把描述符 entry 改指跳板，保留 toc；4 字节对齐写、无中间态、不需要 icache；
-  写失败自动回退 `.text` 序言补丁（回退前要求序言逐字匹配）；
-- 三档写入 + 每次读回校验；回退路径按"中间态可执行"的顺序落地，中途失败按原值回滚。
-
-**尚未打通（仍未上机）**
-
-- 三个 hook（`netRecv`/`netSend`/`netGetHostByName`）一次都没有在真机装过；
-- 因此以下链路全部**未经真机验证**：LV2 storage/ATAPI 读 TOC、MusicBrainz TLS 查询、AMG 响应注入、DNS 重定向、封面写入 mms 并以 `ICON0.PNG` 显示。
-
----
-
-## 工作原理
-
-XMB 显示一张 CD 的原生链路（逆向自固件模块 `x3_amgsdk.sprx`，4.91 的 vsh/amgsdk 分析产物见 `ida_work/`）：
-
-1. 插 CD 后，XMB 发 CDDB 查询拿基础信息；
-2. XMB 的 AMG 客户端向 `dmr.allmusic.com/sdkrequest` 发 **BIN 二进制请求**，拿回 30 槽位的专辑记录；
-3. 槽位 10/16/17/24 是**封面引用**，XMB 据此发第二次 BIN 请求取图，`'A'`（Artwork）节里槽位 0 就是 JPEG 字节；
-4. 封面写入 mms 数据库，以 `ICON0.PNG` 形式显示。
-
-插件在 VSH 进程内 hook 三个 sys_net 入口，在协议链的三个位置注入自己：
-
-| Hook | 拦截什么 | 注入什么 |
-| --- | --- | --- |
-| `send` | XMB 的 CDDB 查询 / AMG BIN 请求 | 提取触发信号，起后台预取线程 |
-| `recv` | 原始响应 | 替换为插件生成的 AMG 二进制（按 1:1 字节账目分片） |
-| `netGetHostByName` | 对已停运 `dmr.allmusic.com` 的解析 | 重定向到一个在线 HTTP 服务器，让取图请求能建立连接 |
+### 工作原理
 
 ```mermaid
 flowchart LR
-    A["XMB 插入 CD<br/>发 CDDB query"] --> B["send hook<br/>起预取线程"]
-    B --> C["读物理光驱 TOC (ATAPI)<br/>失败则回退解析请求里的 TOC"]
-    C --> D["MusicBrainz fuzzy 查询<br/>(TLS 1.2, 后台线程)"]
-    D --> E["构建 AMG 专辑响应<br/>槽 10/16/17/24 = 封面引用"]
-    D --> F["从 Cover Art Archive<br/>下载封面 JPEG"]
-    E --> G["recv hook 替换响应"]
-    G --> H["XMB 解析专辑记录"]
-    H --> I["XMB 发 BIN 取图请求"]
-    I --> J["netGetHostByName hook<br/>把 dmr.allmusic.com 指向可用服务器"]
-    J --> K["recv hook 流式回放<br/>伪造图像响应 (slot 0 = JPEG)"]
-    K --> L["封面写入 mms → ICON0 显示"]
-    H --> M["文本信息显示"]
+    A["XMB 插 CD<br/>x3_amgsdk 发 sdkrequest"] --> B["插件读内存机器码<br/>li r0,80 → li r0,8790"]
+    B --> C["插件改内存字符串<br/>allmusic... → 127.0.0.1"]
+    C --> D["本机监听 8790<br/>recv HTTP 请求"]
+    D2["固件按新常量 connect :8790<br/>与 webMAN 占用的 TCP:80 无关"] --> D
+    D --> E["读光驱 TOC (ATAPI)<br/>或固定样例模式"]
+    E --> F["MusicBrainz DiscID 查询<br/>TLS 1.2 后台"]
+    F --> G["构建 30 槽 AMG 专辑记录"]
+    G --> H["回固件解析器 sub_2D0C"]
+    H --> I["XMB 显示 Album / Artist / Genre / 曲目"]
+    G -. "槽 10/16/17/24 封面引用（默认关闭）" .-> J["二次 BIN 取图请求"]
+    J -.-> K["'A' 分节 slot0 = JPEG"]
 ```
 
-所有耗时操作（DNS、TLS、HTTP）都在后台线程 `cdinfo-mb` 完成；recv hook 只做 memcpy 级替换，超时或失败一律放行原始数据，不破坏 XMB 原有流程。
+关键设计点：
 
-### AMG 协议要点
+- **先监听，后打补丁。** 补丁一落地固件随时可能查询；此时端口没 bind 会拿到 connection refused，实测整机卡死且日志无任何请求。
+- **持久化 opt-in。** 默认不打补丁；必须创建 `/dev_hdd0/cdinfo_patch.txt`。历史上开关放在 `/dev_hdd0/tmp/`，重启即丢，曾导致补丁裸跑挂死开机。
+- **写原语自检 opt-in。** 自检本身要发 syscall8 写内存，官方构建下曾让 serve 线程静默消失；现在需显式放 `/dev_hdd0/tmp/cdinfo_selftest` 才执行。失败则一个字节都不写。
+- **单线程。** loader 上下文只有第一次 `sys_ppu_thread_create` 能返回，第二次卡死。worker 初始化后直接常驻跑 serve 循环，不再创建线程。
+- **FreeDB 8 位 ID 只作缓存/日志标识**；MusicBrainz 查询用从 TOC 独立计算的 28 字符 DiscID。gnudb 的 `DISCID=` 字段值不能直接反查——必须用完整 TOC 做 `cddb query`，其数据库 key 与记录内的 DISCID 不同。
 
-**传输**：`POST http://dmr.allmusic.com/sdkrequest HTTP/1.0`，multipart 表单，字段名 `data`，二进制体以 `BIN ` 开头；纯 HTTP 1.0，无 UA/TLS。
+### AMG 二进制协议逆向结论
 
-**容器编码**：`byte[0]` = 条目数 N，随后 N+1 个大端 u32 偏移表；条目 i 数据 = `base+off[i]`，长度 = `off[i+1]-off[i]`。整包大端。
+**传输**：`POST http://dmr.allmusic.com/sdkrequest HTTP/1.0`，multipart 字段名 `data`，二进制体以 `BIN ` 开头；纯 HTTP 1.0，无 UA/TLS。服务器由 `/setting/music/cddaServer` 选择。
 
-**专辑记录 30 槽位**（关键槽位）：
+**容器编码**（解析器 sub_95CC）：`byte[0]` = 条目数 N，随后 N+1 个大端 u32 偏移表；条目 i 数据 = `base+off[i]`，长度 = `off[i+1]-off[i]`。整包大端（sub_8D08 做 bswap16/32）。
 
-| 槽位 | 类型 | 语义 |
-| --- | --- | --- |
-| 0, 1 | 字符串 | 专辑名 / 艺术家 |
-| 10, 16, 17, 24 | 容器 → `{u32,u32}×n` | **封面图像引用** |
-| 18 | 容器 → 44B×n | 轨道记录 |
-| 21 | 容器 → 字符串数组 | 标签列表 |
-| 22 | 字符串 | 发行日期 |
+**专辑记录 30 槽位**（解析器 sub_2D0C）：
 
-**图像响应**：HTTP 头之后是分节列表 `[1B 类型][4B 长度][数据]`；类型 `'A'`（Artwork）是一条完整 30 槽记录，**槽位 0 = JPEG 原始字节**。
+| 槽位 | 类型 | 作用 |
+|---|---|---|
+| 0 | 字符串 | 开关而非值：填了让曲目取专辑级 artist，留空取每轨自己的 artist；自身不显示 |
+| 1 / 4 / 9 | 字符串 | Album / Artist（碟图标）/ Genre（仅曲目界面） |
+| 10, 16, 17, 24 | 容器 | 封面引用 `{u32,u32}`；**填文本会硬锁机**，默认全空 |
+| 11 | u16 | Disc Number 后半 |
+| 15 | 容器 | 曲目组（轨道列表 + 两个数字） |
+| 22 / 23 | 字符串 / 裸字节 | 发行日期 / 总时长；消费者未定位，显示效果零证据 |
+| 28 / 29 | u16 | 照抄上游真机验证值 0 / 7；"29 须大于 6"是黑盒经验，4.91 的 x3_amgsdk 里无此判断，详见 §7 |
 
-更完整的逆向结论见 [`docs/FIRMWARE_4.91_CDINFO_RE.md`](docs/FIRMWARE_4.91_CDINFO_RE.md)（通知链路、promoterStatus 枚举、数据层 schema、封面约束、OPD 段权限证据）。
+**轨道记录 17 字段**：field 1 = 曲名，field 6 = 四项字符串组，位置 2 是该轨自己的 artist，field 15/16 必须发 0。
 
-`ida_work/` 下的可复用材料：
+**图像响应**：HTTP 头之后是 `[1B 类型][4B 长度][数据]` 分节列表，类型枚举 `T A D G N P C O E`；`'A'` 节是一条 30 槽记录，**槽位 0 = JPEG 原始字节**。
 
-- `dec/`：vsh + 相关模块的解密 ELF；`alldec/`：211 个 vsh 模块的全量解密（静态检索用）；
-- `explore_notif.py`、`notify2.py`、`mdimp6_s2.py`、`mms_guard.py`、`mdimp6_cover4.py`：字符串→xref→反编译的脚本模板；
-- `find_net_calls.py`（定位 `bl` 到 recv/send 的调用点并回溯 flags）、`sc8.h`（Cobra syscall8 opcode 表）。
+完整槽位表与证据等级见 [AMG_RECORD_FORMAT.md](docs/AMG_RECORD_FORMAT.md)，逆向过程见 [逆向分析汇总](docs/2026-12-10-逆向分析汇总.md)。
 
-> 加载注意：解密产物 `e_type=0xffa4`，IDA 批处理前要改成 `2`；字符串的 IDA 地址不等于文件偏移（`vsh.self` 为 `-0x10000`，`x3_mdimp6` 为 `+0xF0`），查 xref 用错会全部落空。
+槽位 28/29 已用本地 IDA 独立复核：4.91 的 `sub_2D0C` 只把它们读成两个 i16，并没有任何 ">6" 的比较；上游的"必须大于 6"是黑盒经验，不是固件里的条件。详见 [AMG_RECORD_FORMAT.md §7](docs/AMG_RECORD_FORMAT.md)。
 
----
+### 构建与安装
 
-## 构建
+**构建**（Windows PowerShell 5.1 / 7）：SDK 与工具链默认位于 `D:\PS3officialSDK\sdk475\cell`、`D:\PS3officialSDK\toolchain\cell`；可用 `CDINFO_SDK_ROOT` / `CDINFO_TC_ROOT` 覆盖。产物统一出到 `build/`。
 
-**依赖**：PS3DK v0.31.0（Linux PPU 工具链 gcc16 + Linux host tools + Windows SDK 的 PowerPC 库/头/crt，三者都要），以及 PolarSSL 1.3.9 portlib（CI 里现建）。
+```powershell
+# 固定 AMG 样例 + 离线封面样例（当前产物，下一步上机验证）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/build_plugin_official.ps1 -LookupMode 3 -EnableCover
 
-```bash
-export PS3DEV=/opt/ps3dk/ps3dev
-export PS3DK_SDK=/opt/ps3dk/ps3-sdk-v0.31.0-windows-x86_64
-export PS3DK_TOOLBIN=/opt/ps3dk/ps3-sdk-tools-v0.31.0-linux-x86_64/bin
-export PS3DK=$PS3DK_SDK
-export PATH=$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DK_TOOLBIN:$PATH
+# 固定 AMG 文字样例（封面关闭，作对照）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/build_plugin_official.ps1 -LookupMode 3
 
-make -B                              # 默认：完整插件
-make -B ENABLE_SAFE_MODE=1           # 安全模式：只做解析+自检，不写任何 VSH 内存
+# 完整在线路径（构建成功不等于真机验证通过）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/build_plugin_official.ps1 -LookupMode 0 -EnableCover
 ```
 
-### 产物链（三段，各自可验）
+| 参数 | 默认 | 含义 |
+|---|---|---|
+| `-LookupMode 0..3` | 0 | 0 完整在线；1 仅 TOC；2 空响应；3 固定 AMG 样例 |
+| `-ProbeLevel 0..5` | 0 | 启动二分；4/5 自动启用安全模式 |
+| `-SafeMode` | 关 | 只监听，不打固件补丁 |
+| `-EnableCover` | 关 | 启用封面引用与取图路径；配合模式 3 使用内置样例，无需网络 |
+| `-EnableExtraSlots` | 关 | 扩展 AMG 槽位 22/23，待真机验证 |
+| `-CobraThread` | 关 | Cobra 代建线程诊断路径 |
 
-```
-src/*.c ──ppu-gcc──▶ build/*.o ──ld (-q, lv2-prx.specs)──▶ ps3_cd_info_plugin.elf   2.1MB 带调试符号
-                                                              │ cp + strip --strip-debug
-                                                              ▼
-                                                          module.elf               686KB
-                                                              │ prx-gen build --name ps3_cd_info --version 0.13
-                                                              ▼
-                                                          module.prx               772KB  官方格式 PRX
-                                                              │ prx-gen check（自检段/模块信息/重定位/导入导出）
-                                                              │ fSELF
-                                                              ▼
-                                                          ps3_cd_info_plugin.sprx   761KB  打进机器的是这个
-```
+产物在 `build/`，同目录 `build_config.json` 记录档位、时间、大小与 SHA256。每次构建覆盖标准产物，部署前核对配置。编译/链接/打包失败均非零退出。
 
-- `.elf` / `module.elf` / `module.prx` 是过程件，不入库、不上传（`*.elf`、`*.sprx` 在 `.gitignore` 里；CI 只上传 `.sprx` 与带符号的 `.elf`）。
-- `module.prx` 是唯一能用 `readelf` 静态检查的形态：`e_type=0xffa4`、`.rodata.sceModuleInfo`、2 个 PT_LOAD（RX `0x00400005` / RW `0x00600006`）、3558 条重定位、导入 `sys_net`(55) / `cellSysmodule`(8) / `sysPrxForUser`(120+1)。
-
-### 为什么不用 PSL1GHT
-
-PSL1GHT 链（`sprxlinker` + `fself`）产出的 ELF `e_type=0x0002`，Cobra 的 PRX 加载器直接拒；而且它**没有** `.rela.*` 重定位、没有 `.rodata.sceModuleInfo`、8 个 PT_LOAD（含空段与私有段）、`.lib.ent` 为空。只改 `e_type` 不够——要在 PSL1GHT 上补齐这些，等于把 `prx-gen` 重写一遍。两套链最后都用 `fSELF` 封装，所以差别**只在 PRX 这一层**。
-
----
-
-## 安装
+**安装**：
 
 1. 复制 `ps3_cd_info_plugin.sprx` 到 `/dev_hdd0/plugins/`；
-2. 路径加入 `/dev_hdd0/boot_plugins.txt`（绝对路径、行尾不能带 CR）；
-3. **真断电重启**（`/reboot.ps3` 之类，XMB 软重载不会重新读 `boot_plugins.txt`），确认 Cobra 插件支持已启用；
-4. 插入音频 CD。
+2. 加入 `/dev_hdd0/boot_plugins.txt`；
+3. 创建 `/dev_hdd0/cdinfo_enable.txt`（持久总开关，缺失则插件惰性退出）；
+4. 确认安全后创建 `/dev_hdd0/cdinfo_patch.txt` 才启用固件数据补丁；
+5. 重启，插入音频 CD。需在 XMB 音乐列打开；必要时选 "Get Track Information"。
 
-VSH 插件槽名为 `ps3_cd_info`。
+不要在没有可靠写内存能力的环境启用补丁。救机：FTP 删掉 `cdinfo_patch.txt` 和 `cdinfo_enable.txt` 即可安全重启。
 
----
+**宿主机验证**：
 
-## 运行期自检与写原语（本版重点）
-
-### 1. 目标自检（只读，先于任何写入）
-
-4.91 的 `recv`/`send` 实体是 libnet 的两个薄包装（`0x1d674` / `0x1d77c`），体内是 `... -> li r11,707|710 -> sc`，入口前 6 条序言为：
-
-```
-stdu r1,-160(r1) / mflr r0 / std r27,120(r1) / std r28,128(r1)
-/ std r29,136(r1) / std r30,144(r1)
+```powershell
+python tests/local/run_host_tests.py
+python tests/local/validate_r25_compat.py
 ```
 
-插件先核对 **sc 号**（不对就拒装），再比对 **这 6 个字**——序言不符只意味着"不能回退到 `.text`"，
-OPD 装法仍然可用。换固件不会"跳飞"到错误的字节上。
+需要 GCC（Windows 默认 `C:/mingw64/bin/gcc.exe`，可用 `HOST_CC` 指定）。当前结果：模式 0 与模式 3 均通过官方编译链接打包；兼容运行时 8 项通过；宿主机套件 **14/15**，`test_99track` 因 32 KB scratch 容量不足失败，属原有限制（已用迁移前源码复现同样失败）。
 
-### 2. 写原语：三档，逐档读回
+### 封面链路（宿主机已验证部分）
 
-| 档 | 通道 | 条件 |
-| --- | --- | --- |
-| 1 | PS3MAPI `syscall8(0x7777, 0x0032)` `SET_PROC_MEM` | 需要 `core >= 0x0120`（判据同 `ps3mapi-lib` 的 `has_ps3mapi()`）；探测不到就整档跳过 |
-| 2 | 原生 `syscall 201` (`sys_process_write_memory`) | 不依赖任何 payload；插件在 vsh 进程里，目标即自身，LV2 自进程放行 |
-| 3 | — | 都不成功则返回失败，**调用方不得继续打补丁** |
+**正式发布档不含封面**（封面代码不编译进产物）。需要封面时用 `-EnableCover` 单独构建（实验档），取图顺序见 `src/musicbrainz.c` 的 `mb_fetch_cover()`：
 
-写入后一律读回比对：**直接读优先**（目标页只禁写不禁读，读到的就是执行线程将取到的字节），两条读 syscall（`200` / GET_PROC_MEM）作补充。参数序两套不同，注意别抄错：PS3MAPI 是 `(pid, addr, buf, size)`，原生是 `(pid, addr, size, buf)`。
+1. iTunes Search（按艺术家 + 专辑名，取首个结果的 `artworkUrl100` 升到 250×250）；
+2. mzstatic CDN 取图（同一域名下两次 HTTP）。
 
-**顺序**：先用插件自己 `.text` 的 canary 证明原语可用（写坏只坏插件自己），再动 vsh——因为**回滚用的是同一个原语**，没证明之前打补丁等于烧掉退路。
 
-### 3. 装法：OPD 劫持（默认）与 `.text` 回退
+宿主机覆盖（`tests/test_cover_pipeline.c`）：**只走 iTunes、不再访问 CAA**、尺寸段升到 250、**JPEG 内含 `\r\n\r\n` 不被误切**、Content-Length 不符/超限、chunked 拒绝、HTML 误响应、缺 EOI 截断、代理双 HTTP 头、缓冲不足干净失败。
 
-4.91 的 `vsh.self` 里，函数体和描述符分居两个权限段：
+同时修掉三处真实缺陷：
 
-| 段 | 范围 | 权限 | 内容 |
-| --- | --- | --- | --- |
-| 0 | `0x10000`–`0x6BBEA8` | `R-X` | 函数体（`netRecv` entry `0x1D674`） |
-| 1 | `0x6C0000`–`0x708108` | `RW-` | 导出 OPD 表（`netRecv` OPD `0x6E9620`、`netSend` `0x6E9628`） |
+- **二进制解析**：原实现用字符串查找切 HTTP body，JPEG 内部出现 `\r\n\r\n` 会切错；改为只扫头部、按 Content-Length 校验，并校验 SOI/EOI。
+- **缓存被覆盖**：图像应答原先复用文字 AMG 缓冲，会破坏后续文字响应；改为独立发送。
+- **内存预算**：封面缓存从 160 KB 降到 24 KB；图像应答不再复制整张 JPEG，改为「130 B 头 + JPEG」两次裸发。`amg_server.o` 实测 `.bss`：模式 3 纯文字 53,392 B，开封面 78,112 B（+24,720 B）。
 
-所以默认装法是**改 OPD 的第 0 个字**（entry），第 1 个字（toc）原样保留：
-调用方仍按 ELFv1 的 `ld r2, 4(r11)` 拿到 vsh 的 TOC，跳板只需保住 `r2`。
-这条路径不写代码页，也就没有"只读页写失败"和"半条跳转"两类问题。
+新增离线封面样例 `include/amg_test_cover.h`（32×32，791 B JPEG）。`-LookupMode 3 -EnableCover` 时图像引用槽直接指向这张内置图，**不读光驱、不联网**，可单独验证「引用槽 → BIN 请求 → 图像应答」。
 
-- OPD 写失败（部分 payload 会保护导出表）→ 自动回退 `.text` 序言补丁；
-- 回退要求入口 6 条序言逐字匹配，否则拒绝安装（宁可不装，不跳错地址）；
-- 三个 hook 各自独立降级，日志里分别标注。
+> 构建时发现并修复两个隐蔽缺陷：
+>
+> 1. **封面代码被优化删除**：模式 3 原先从不写 `cover_len`，GCC 判定分支恒假后把整条封面路径连同缓冲一起删掉——表面"构建成功"，产物里却没有封面代码。现已补上样例赋值，并用符号检查确认 `cover_buf`/`cover_head` 真实存在。
+> 2. **缺 `strtoul`**：`compat_impl.c` 只提供了 `strtol`/`_Stoul`。模式 3 因 `mb_query` 被 GC 掉而侥幸能链接；一旦开启封面，`amg_server.c` 的 `strtoul` 就被引用，链接报 undefined reference。现已补上按 unsigned long 累加（8 位 hex 在 32 位 long 上会翻符号）的实现，并加 4 条宿主机断言。
 
-对照开关 `/dev_hdd0/tmp/cdinfo_hook_text_only`：存在时跳过 OPD、强制走序言补丁，
-用于真机 A/B，不用重编译。
+三种官方产物：
 
-装成功时日志形如：
+| 档位 | 文件 | 大小 |
+|---|---|---|
+| 正式发布 v0.0.4（无封面） | `ps3_cd_info_plugin.sprx` | 356,112 B |
+| 模式 3 + 纯文字（对照） | `ps3_cd_info_plugin_plain.sprx` | 338,168 B |
+| 模式 0 + 在线封面 | `ps3_cd_info_plugin_live_cover.sprx` | 344,384 B |
 
-```
-hook: recv via OPD (vsh .text untouched)
-hook: send via OPD (vsh .text untouched)
-hook: ghbn via OPD (vsh .text untouched)
-=== status[...]: hooks recv=OK send=OK mode=opd dns=opd ... ===
-```
+**仍未验证（需真机）**：XMB 是否真的发出 BIN 请求、能否正确解码这张 JPEG；24 KB 上限下大封面是否够用；iTunes/mzstatic 域名在 VSH 裸线程里的可达性。
 
----
+### 排错
 
-## 日志与判读
-
-| 文件 | 用途 |
-| --- | --- |
-| `/dev_hdd0/tmp/cd_plugin.log` | 裸 `sysLv2FsWrite` 追踪（`debug_trace`），不依赖 debug 初始化，早期阶段也能写 |
-| `/dev_hdd0/tmp/cd_plugin_debug.log` | 结构化日志（`debug_log`，手写 `mini_vformat`，不碰 stdio 锁） |
-| `/dev_hdd0/tmp/cd_plugin_verbose.txt` | 存在即把日志级别提到 VERBOSE |
-| `/dev_hdd0/tmp/cdinfo_hook_send_only` | 存在时**只装 send hook**（recv 一侧不动），删文件恢复完整安装 |
-| `/dev_hdd0/tmp/cdinfo_hook_text_only` | 存在时**跳过 OPD**，强制走 `.text` 序言补丁（A/B 用） |
-
-正常启动顺序（探针版）：
-
-```
-PS3 CD Info Plugin starting...
-debug_init: enter / verbose check done / before env header
-env: enter / env: done
-worker: before mb_cache_init
-net: VSH mode, skip sysmodule/netInitialize
-Cache initialized
-hook: enter
-resolve: entry=0x0001d674 toc=0x00705648 insn=f821ff61 7c0802a6
-hook: target recv sc=0x2c3 / target send sc=0x2c6
-hook: target self-check OK
-probe: ps3mapi core=0x…
-probe A ps3mapi  rc=0x…  readback=OK|MISMATCH
-probe B native201 rc=0x… readback=OK|MISMATCH
-probe: write tier=1|2 (ps3mapi|native201)   ← 或 NO working write primitive
-hook: OPD preferred
-hook: recv via OPD (vsh .text untouched)
-hook: send via OPD (vsh .text untouched)
-hook: ghbn via OPD (vsh .text untouched)
-```
+日志：`/dev_hdd0/tmp/cd_plugin_debug.log`（**只此一份**，启动/运行时/追踪全写这里）。
 
 | 现象 | 含义 / 处置 |
-| --- | --- |
-| `hook: recv/send/ghbn via OPD` | **期望形态**：只写了 RW 数据段，代码页未动 |
-| `hook: OPD write failed, fallback to .text` | 该符号的 OPD 也被保护了，走了旧路径；行为不变 |
-| `hook: prologue MISMATCH (text fallback disabled)` | 序言不符，只能靠 OPD；若同时 OPD 也失败则该 hook 不装 |
-| `mode=opd` / `mode=text` / `dns=opd` | 状态行里的装法自述，和上面的日志必须一致 |
-| 没有日志 | 插件没被加载：检查 `boot_plugins.txt`、是否真重启、Cobra 插件支持 |
-| `hook: target self-check FAILED` | 不是 4.9x 这份 vsh（或 sys_net 导出被别的 payload 换过）→ 不装，正常 |
-| `probe: NO working write primitive` | 两条写通道都不可用：换带 PS3MAPI 的环境（webMAN MOD / Mamba）或检查 CFW |
-| `probe B … OK` | **原生 201 可用**，从此不需要 PS3MAPI |
-| `probe A … OK` | PS3MAPI 可用；若之前 MISMATCH，说明瓶颈在目标页而非 API |
-| `wpm: readback MISMATCH nonzero=… match=…/…` | 写没生效或写歪了：`nonzero=0` 偏"被拦"，部分 `match` 偏"地址/参数错" |
-| XMB 卡顿约 12 秒 | 命中 CDDB 路径后在 `prefetch_wait` 有界等待（`PREFETCH_MAX_WAIT_MS`），超时放行原响应 |
-| 启动异常 | 用安全模式启动后移除插件条目；或改用 `ENABLE_SAFE_MODE=1` 构建 |
+|---|---|
+| 无日志 | 插件未加载，检查 `boot_plugins.txt` 路径是否带前导 `/` |
+| `plugin inert: no cdinfo_enable.txt` | 持久总开关缺失，创建它 |
+| `selftest skipped (opt-in)` | 正常默认行为；要验写原语才放 `cdinfo_selftest` |
+| `write primitive unavailable` | 904/905、PS3MAPI、native201 全失败，不碰固件 |
+| `patch disabled (no cdinfo_patch.txt)` | 默认安全态，监听仍在跑 |
+| `port 8790 unavailable, giving up` | 端口被占；检查其它服务，或删 LAN flag 只监听回环 |
+| `no port constant` / `no host string` | x3_amgsdk 未加载或固件版本不匹配 |
+| 插碟后整机卡死 | 补丁先于监听或写原语不可用；先删 `cdinfo_patch.txt` |
+| 模式 3 显示不对 | 固定样例只验证字节结构，不代表 XMB 解码正确 |
+| TLS 握手失败 | 现有路径为 `SSL_VERIFY_NONE`；固件 cellHttp 握手原因未实机证实 |
 
----
-
-## 原生链路验收与前置门（逆向结论）
-
-> 依据：[`docs/FIRMWARE_4.91_CDINFO_RE.md`](docs/FIRMWARE_4.91_CDINFO_RE.md)。这些是固件行为，不是本插件的开关。
-
-### 验收只看一个字段：`StorageMedia:Common.stat.promoterStatus`
-
-| 值 | 原生判定 | 对应故障 |
-| --- | --- | --- |
-| `1` | ONE_DATASET，写库成功 | **注入正确** |
-| `3` | 多条候选但自动挑一条 | 应答里塞了多份 dataset |
-| `2` | 多条候选（弹选择） | 同上 |
-| `4` | 判为无数据集 | 槽位/首末轨/长度不对 |
-| `11` | 服务器错误 / 不可解析 | HTTP 封装或头部不对 |
-| `9` / `10` | 网络错误 / 接口 down | 传输层没成，压根没进解析 |
-| `5` / `6` | EULA 未激活 / 拒绝 | 原生不会发请求 |
-
-成功路径**没有任何 toast**：只有音乐列里出现专辑名、曲目与封面。不要等弹窗。
-
-### 四个前置门（任何一个都会让链路"静默不发作"）
-
-- `/setting/music/cddaEula`：未同意过 → 原生根本不发请求；
-- `/setting/net/enable`：0 → 不走网络；
-- `/setting/net/httpProxyFlag/Server/Port`：配了代理，请求目标是代理主机，**按域名匹配会全错过**（本插件已按 `/sdkrequest` 路径匹配）；
-- `/setting/music/cddaServer`：非 0 → 请求打到 `dmrdev.allmusic.com`。
-
-### 测试卫生
-
-原生对 `promoterStatus ∈ {1, 2, 13}` 的媒体条目**直接跳过、不再发请求**。
-成功过一次的碟，重插不会有任何动静——第一判据是"日志里有没有抓到 `/sdkrequest`"，
-抓不到先查 EULA / 代理 / 旧记录，再怀疑钩子。每轮测试换碟，或先清掉该 CDDA 记录。
-
----
-
-## 测试
-
-| 测试 | 内容 |
-| --- | --- |
-| `tests/sim_hook/run.sh` | qemu-ppc64 用户态仿真「覆盖入口 24 字节 → hooked → 经描述符调 resume → 回 entry+24」全链路，校验 r2 与栈平衡；带两组负向对照（`NEG_TOC` 不装回 TOC、`NEG_SP` 少弹 16 字节栈帧），证明判据真的会失败 |
-| `tests/ghbn_prologue_test.c` | `ghbn_prologue_replayable()` 的宿主机单测（分支/blr/填充/序言特征） |
-| `tests/test_*.c` | AMG 槽位、99 轨 TOC、封面分节、CDDB 文本等纯逻辑宿主机测试 |
-
-CI（`.github/workflows/build.yml`）跑构建 + `prx-gen check` + 产物格式校验，并把 `.sprx` 推到 `ci-build` 分支方便取回。
-
----
-
-## 模块
+### 模块说明
 
 | 模块 | 职责 |
+|---|---|
+| `src/main.c` | PRX 入口；loader 裸线程转 worker；持久开关与档位判定 |
+| `src/amg_patch.c` | 枚举 PRX 定位 `x3_amgsdk`，按指令模式改端口常量、按字符串匹配改主机名 |
+| `src/amg_server.c` | 8790 监听、HTTP/BIN 请求解析、respond-first、单线程 serve 循环 |
+| `src/mem_write.c` | 写原语分档探测（debug905 → PS3MAPI → native201）与自检 |
+| `src/toc_reader.c` | LV2 storage syscall + ATAPI READ TOC、MSF 解析、FreeDB DiscID |
+| `src/musicbrainz.c` | TLS 客户端、DiscID 查询、JSON 解析、缓存、限流、封面下载 |
+| `src/amg_response.c` | 30 槽 AMG 专辑/图像响应构建（纯字节操作，宿主机可测） |
+| `src/compat_impl.c` | 官方 SDK 兼容运行时与零 libc 映射 |
+| `src/debug.c` | 文件日志与 VSH 安全通知 |
+| `tools/` | 官方构建、签名、诊断及构建产物交接脚本 |
+| `docs/`、`upstream/`、`ida_work/` | 实测记录、上游参考与逆向资料 |
+
+### 致谢
+
+- [simple-cd-info](https://codeberg.org/mohasi/ps3-dev)（mohasi）— AMG 格式、槽位实测与"只改数据不改代码"的 HEN 兼容方案
+- [bucanero/ps3libraries](https://github.com/bucanero/ps3libraries) — polarssl/curl 的 PSL1GHT portlibs 构建脚本
+- [RPCS3](https://github.com/RPCS3/rpcs3) — 公开 key_vault 与 PS3 系统结构参考
+- [MusicBrainz](https://musicbrainz.org/) / [Cover Art Archive](https://coverartarchive.org/) / [gnudb](https://gnudb.org/) — 开放元数据与封面
+
+---
+
+## English
+
+### What is this
+
+A PS3 SPRX plugin that restores audio-CD information — artist, album, genre and track titles — on the XMB.
+
+XMB ships with an online CD-info protocol, but its server (the AMG service behind `dmr.allmusic.com`) has been dead for years, so a console today only shows "Track 1", "Track 2". Rather than hooking network calls, this plugin runs a local responder and changes **two data constants** in the firmware module `x3_amgsdk`: port 80 → 8790 and the hostname → `127.0.0.1`. The firmware issues its own request and parses the reply itself, so the display stays native.
+
+| | |
 | --- | --- |
-| `src/main.c` | VSH 入口：起 worker 线程 + `syscall 41` 退出 loader 线程 |
-| `src/hook_net.c` | 三重 hook、自检、三档写原语、预取 worker、AMG phase 状态机、流式回放 |
-| `src/toc_reader.c` | LV2 storage syscall + ATAPI `READ TOC (0x43)`、MSF 解析、FreeDB discid |
-| `src/musicbrainz.c` | TLS 客户端、fuzzy TOC 查询、手写 JSON 解析、LRU/负缓存、限流、封面下载 |
-| `src/amg_response.c` | AMG 专辑/图像响应构建（纯字节操作，宿主机可测） |
-| `src/formatter.c` | CDDB 文本回退、HTTP 包装 |
-| `src/debug.c` | 无 stdio 的日志/格式化、`debug_trace` 裸追踪 |
-| `include/ps3dk_compat.h` | PSL1GHT 名 → PS3DK 原生 `sysLv2Fs*` 映射 |
+| Artifact | `build/ps3_cd_info_plugin.sprx` (356,112 B, v0.0.4, no cover) |
+| Toolchain | Sony official SDK 4.75, Windows PowerShell; no PSL1GHT / Docker |
+| Data sources | musicbrainz.org (metadata), coverartarchive.org (covers, off by default) |
+| Transport | trimmed PolarSSL 1.3.9; local responder is plain HTTP on 127.0.0.1:8790 |
+| Firmware changes | two **data** patches, not code hooks; persistent opt-in required |
+| Real-hardware testing | load/log/listen/accept/local HTTP/LAN responder and TCP:443 verified; full TOC→MB→AMG→XMB loop still open |
 
----
+### How it works
 
-## 已知限制
+```mermaid
+flowchart LR
+    A["XMB inserts CD<br/>x3_amgsdk sends sdkrequest"] --> B["plugin reads machine code in memory<br/>li r0,80 → li r0,8790"]
+    B --> C["plugin rewrites string in memory<br/>allmusic... → 127.0.0.1"]
+    C --> D["local listener on 8790<br/>receives HTTP request"]
+    D2["firmware connects :8790 using new constants;<br/>unrelated to TCP:80 held by webMAN"] --> D
+    D --> E["read disc TOC (ATAPI)<br/>or fixed sample mode"]
+    E --> F["MusicBrainz DiscID lookup<br/>TLS 1.2 background"]
+    F --> G["build 30-slot AMG album record"]
+    G --> H["firmware parser sub_2D0C"]
+    H --> I["XMB shows Album / Artist / Genre / tracks"]
+    G -. "cover refs slots 10/16/17/24, off by default" .-> J["second BIN image request"]
+    J -.-> K["'A' section slot 0 = JPEG"]
+```
 
-- **仅 4.9x**：目标入口地址、sc 号、序言都是按 4.91 vsh 核对过的；其它固件会拒装（安全，但没功能）。
-- **尚未上机**：OPD 劫持已实现并本地编译验证，但没在真机跑过；能不能装上仍取决于实测。
-- **OPD 可能被保护**：部分 payload 会 protect 导出表，此时自动回退 `.text`；两条都失败则该 hook 不装。
-- **直接 `bl` 调用不受 hook 影响**：影响面比改函数体小，这是刻意的。
-- **PS3HEN 未验证**：HEN 的运行时补丁可能改变 hook 目标。
-- 封面链路要求能连 `gnudb.gnudb.org`（作为 DNS 重定向的落地服务器）与 `coverartarchive.org`。
-- MusicBrainz 无对应 TOC 的唱片会走 404 负缓存，只显示 CDDB 文本。
+Key design points:
 
----
+- **Listen first, patch second.** Once the patch lands the firmware can query at any moment; an unbound port yields connection refused, which was observed to hard-lock the console with no request in the log.
+- **Persistent opt-in.** No patch by default; `/dev_hdd0/cdinfo_patch.txt` must exist. An earlier switch under `/dev_hdd0/tmp/` was wiped on reboot, once leaving the patch active and hanging boot.
+- **Write-primitive self-test is opt-in.** The test itself issues syscall8 writes and once made the serve thread vanish silently in the official build; `/dev_hdd0/tmp/cdinfo_selftest` enables it. On failure no byte is written.
+- **Single thread.** Only the first `sys_ppu_thread_create` returns in the loader context; the worker stays resident in the serve loop.
+- The 8-digit FreeDB ID is a cache/log label only. MusicBrainz uses a 28-character DiscID computed from the TOC. A gnudb `DISCID=` value cannot be used to read back directly — its database key differs; query with the full TOC.
 
-## 致谢
+### AMG binary protocol (RE notes)
 
-- [simple-cd-info](https://codeberg.org/mohasi/ps3-dev)（mohasi）— AMG 格式与槽位显示的实测成果，本项目协议工作的地基
-- [bucanero/ps3libraries](https://github.com/bucanero/ps3libraries) — polarssl portlibs 构建脚本
-- [bucanero/ps3mapi-lib](https://github.com/bucanero/ps3mapi-lib) — PS3MAPI 调用形状与原生 201/200 兜底路径的依据
-- [PS3DK](https://github.com/FirebirdTA01/PS3DK) — 官方格式 PRX 构建链（`prx-gen` / `fSELF`）
-- [RPCS3](https://github.com/RPCS3/rpcs3) — 公开 key_vault 与 PS3 结构参考
-- [MusicBrainz](https://musicbrainz.org/) / [Cover Art Archive](https://coverartarchive.org/) — 开放元数据与封面
+**Transport**: `POST http://dmr.allmusic.com/sdkrequest HTTP/1.0`, multipart field `data`, body starts with `BIN `; plain HTTP 1.0, no UA/TLS.
 
----
+**Container encoding** (parser sub_95CC): `byte[0]` = entry count N, then N+1 big-endian u32 offsets; entry i spans `base+off[i]`..`off[i+1]`.
 
-# English
+**Album record, 30 slots** (parser sub_2D0C):
 
-A PS3 SPRX plugin that makes XMB show **full audio-CD information** — artist, album, genre, release date, per-track durations, and the **album cover**. XMB's own online CD-info service (AMG at `dmr.allmusic.com`) has been dead for years; this plugin hooks XMB's network layer and rebuilds those responses from MusicBrainz data.
+| Slot | Type | Meaning |
+|---|---|---|
+| 0 | string | Switch, not a value: filled → tracks use album artist; empty → per-track artist; never displayed |
+| 1 / 4 / 9 | string | Album / Artist (disc icon) / Genre (track screens only) |
+| 10, 16, 17, 24 | container | Cover refs `{u32,u32}`; **text hard-locks the console**, left empty by default |
+| 11 | u16 | Disc Number, second half |
+| 15 | container | Track group (track list + two numbers) |
+| 22 / 23 | string / raw bytes | Release date / total length; consumer never located, no display evidence |
+| 28 / 29 | u16 | Upstream's hardware-verified values 0 / 7; the "must exceed 6" rule is black-box observation, no such check exists in 4.91 x3_amgsdk — see §7 |
 
-> **Status.** Build chain, PRX format and SELF container are done and verified locally: the plugin loads under Cobra, stays resident in VSH, and XMB does not crash. The memory-write deadlock has a way out: the default install is now an **OPD hijack** — only descriptor word 0 (in vsh's RW data segment) is rewritten, so the read-only `.text` is never touched; the old prologue patch is used only as a fallback when the OPD write fails *and* the prologue matches verbatim. The hook still has **not** been installed on real hardware, so CD info and covers have never actually been displayed. Firmware-side findings (notification chain, data layer, cover constraints) live in [`docs/FIRMWARE_4.91_CDINFO_RE.md`](docs/FIRMWARE_4.91_CDINFO_RE.md).
+**Track record, 17 fields**: field 1 = title, field 6 = group of four strings (position 2 = that track's artist), fields 15/16 must be zero.
 
-| Item | Value |
-| --- | --- |
-| Artifact | `ps3_cd_info_plugin.sprx` (~761 KB) |
-| Module / version | `ps3_cd_info` / 0.13 (SELF attr `0x8000`) |
-| Target firmware | 4.91 family (4.92 / 4.93 share the same vsh); other firmware is refused by the self-check |
-| Runtime | Cobra-based CFW (Evilnat etc.); PS3HEN unverified |
-| Toolchain | PS3DK v0.31.0 (gcc16 + `prx-gen` + `fSELF`) |
-| Data | musicbrainz.org, coverartarchive.org |
-| Transport | HTTPS / TLS 1.2, trimmed statically linked PolarSSL 1.3.9 |
+**Image response**: after the HTTP header, `[1B type][4B length][data]` sections with types `T A D G N P C O E`; the `'A'` section is a full 30-slot record whose **slot 0 is raw JPEG**.
 
-**How it works.** On disc insertion XMB sends a CDDB query, then a binary BIN request to `dmr.allmusic.com/sdkrequest` and parses a 30-slot album record; slots 10/16/17/24 are cover references, and the follow-up BIN request returns an `'A'` section whose slot 0 is the JPEG. The plugin hooks `send` (detect request, spawn prefetch), `recv` (replace the response, 1:1 byte accounting) and `netGetHostByName` (redirect the dead host to a live HTTP server). All slow work happens on a background thread; on timeout or failure the original data always passes through.
+Full slot table and evidence levels: [AMG_RECORD_FORMAT.md](docs/AMG_RECORD_FORMAT.md); RE trail: [逆向分析汇总](docs/2026-12-10-逆向分析汇总.md).
 
-**Build.** Requires PS3DK v0.31.0 (Linux PPU toolchain, Linux host tools, Windows SDK for the platform-independent PowerPC libs) plus the PolarSSL 1.3.9 portlib. Set `PS3DEV`, `PS3DK_SDK`, `PS3DK_TOOLBIN`, `PS3DK` and run `make -B`; `make -B ENABLE_SAFE_MODE=1` builds a read-only variant that never writes VSH memory. The chain is `.elf -> module.elf -> module.prx (prx-gen, e_type=0xffa4, module info, relocations) -> .sprx (fSELF)`. PSL1GHT cannot be used for this: its output keeps `e_type=0x0002`, has no `.rela.*` and no `.rodata.sceModuleInfo`, so Cobra rejects it.
+Slots 28/29 were independently checked in IDA: the 4.91 `sub_2D0C` only reads them as two i16 values and contains no ">6" comparison. The upstream "must exceed 6" rule is a black-box observation, not a firmware condition — see [AMG_RECORD_FORMAT.md §7](docs/AMG_RECORD_FORMAT.md).
 
-**Install.** Copy the `.sprx` to `/dev_hdd0/plugins/`, add the path to `/dev_hdd0/boot_plugins.txt` (absolute path, no CR), then do a real power cycle — a soft XMB reload does not re-read the list.
+### Build & install
 
-**Self-checks and the write primitive.** Before touching anything, the plugin resolves `recv_stub`/`send_stub` to their OPD and real entry, verifies the body contains `li r11,707|710` + `sc`, and cross-checks the descriptor, then proves a write primitive on a canary inside its own `.text` (two tiers: PS3MAPI `SET_PROC_MEM` when `core >= 0x0120`, then native `syscall 201`, every write verified by direct read-back).
+**Build** — Windows PowerShell 5.1 / 7. SDK at `D:\PS3officialSDK\sdk475\cell`, toolchain at `D:\PS3officialSDK\toolchain\cell`; override with `CDINFO_SDK_ROOT` / `CDINFO_TC_ROOT`. All outputs go to `build/`.
 
-Installation then prefers the **OPD hijack**: only descriptor word 0 is pointed at the jump stub while word 1 (the TOC) is preserved, so callers still load the vsh TOC per ELFv1 and no code page is written. If that write fails, the plugin falls back to patching the entry prologue — only when the first six words match the known 4.91 sequence — writing `[1..5]` first and `[0]` last so the intermediate state stays executable. Each of the three hooks degrades independently. `/dev_hdd0/tmp/cdinfo_hook_text_only` forces the `.text` path for on-device A/B testing.
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/build_plugin_official.ps1 -LookupMode 3 -EnableCover
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/build_plugin_official.ps1 -LookupMode 3
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/build_plugin_official.ps1 -LookupMode 0 -EnableCover
+```
 
-**Logs.** `/dev_hdd0/tmp/cd_plugin.log` (raw trace), `cd_plugin_debug.log` (structured), `cd_plugin_verbose.txt` (force VERBOSE), `cdinfo_hook_send_only` (install the send hook only), `cdinfo_hook_text_only` (skip OPD, force prologue patching). The status line reports `mode=opd|text` and `dns=opd|text|FAIL`.
+| Flag | Default | Meaning |
+|---|---|---|
+| `-LookupMode 0..3` | 0 | 0 online; 1 TOC only; 2 empty response; 3 fixed AMG sample |
+| `-ProbeLevel 0..5` | 0 | startup bisection; 4/5 imply safe mode |
+| `-SafeMode` | off | listen only, never patch firmware |
+| `-EnableCover` | off | cover refs and image path; with mode 3 it uses the built-in sample (no network) |
+| `-EnableExtraSlots` | off | slots 22/23, unverified |
+| `-CobraThread` | off | Cobra thread diagnostic path |
 
-**Native acceptance.** The firmware field `StorageMedia:Common.stat.promoterStatus` is the only real verdict: `1` = accepted, `3`/`2` = multiple datasets, `4` = no dataset, `11` = server/parse error, `9`/`10` = transport failure. A successful promotion shows **no toast** — only the album/track list and cover appear. Four settings gate the whole path (`/setting/music/cddaEula`, `/setting/net/enable`, the HTTP proxy pair, `/setting/music/cddaServer`), and the native promoter skips any disc already at status `1`, `2` or `13`, so re-inserting the same disc issues no request at all.
+Artifact and `build_config.json` are in `build/`. Failures exit non-zero.
 
-**Tests.** `tests/sim_hook/run.sh` runs the full patch -> hooked -> resume chain under qemu-ppc64 with two negative controls; host tests cover the ghbn prologue heuristic, AMG slots, 99-track TOCs and the CDDB text path. CI builds, runs `prx-gen check` and publishes the `.sprx` to the `ci-build` branch.
+**Install**:
 
-**Known limits.** 4.91-only by design; the hook is not installed yet; the OPD table may be protected by some payloads (auto-fallback to `.text`, and if both fail the hook is skipped); direct `bl` callers bypass the hook by design; PS3HEN unverified; the cover path needs `gnudb.gnudb.org` and `coverartarchive.org` reachable.
+1. Copy `ps3_cd_info_plugin_official.sprx` to `/dev_hdd0/plugins/`;
+2. add it to `/dev_hdd0/boot_plugins.txt`;
+3. create `/dev_hdd0/cdinfo_enable.txt` (persistent master switch);
+4. only after confirming stability, create `/dev_hdd0/cdinfo_patch.txt` to enable firmware patches;
+5. reboot and insert an audio CD; open the Music column, or use "Get Track Information".
 
-**Credits.** [simple-cd-info](https://codeberg.org/mohasi/ps3-dev) (AMG format), [bucanero/ps3libraries](https://github.com/bucanero/ps3libraries) (polarssl portlib), [bucanero/ps3mapi-lib](https://github.com/bucanero/ps3mapi-lib) (PS3MAPI call shapes and the native 201/200 fallback), [PS3DK](https://github.com/FirebirdTA01/PS3DK), [RPCS3](https://github.com/RPCS3/rpcs3) (key vault and structure reference), [MusicBrainz](https://musicbrainz.org/) / [Cover Art Archive](https://coverartarchive.org/).
+Recovery: delete `cdinfo_patch.txt` and `cdinfo_enable.txt` over FTP, then reboot.
+
+**Host-side validation**:
+
+```powershell
+python tests/local/run_host_tests.py
+python tests/local/validate_r25_compat.py
+```
+
+Requires GCC (default `C:/mingw64/bin/gcc.exe`, override with `HOST_CC`). Current result: modes 0 and 3 compile/link/package; 8 compat checks pass; host suite **14/15** — `test_99track` fails because the 32 KB scratch cannot hold the 99-track fixture, a pre-existing limit (reproduced with the pre-migration source).
+
+### Cover pipeline (host-verified parts)
+
+Covers are off by default; enable with `-EnableCover`. `mb_fetch_cover()` uses **iTunes Search only** (CAA chain removed in r57).
+
+Covered on the host (`tests/test_cover_pipeline.c`): iTunes-only path, no CAA access, size segment upgraded to 250, **JPEG containing `\r\n\r\n` not mis-split**, Content-Length mismatch/overflow, chunked rejected, HTML body rejected, truncated JPEG rejected, proxy double-header, clean failure on small buffer.
+
+Three real defects fixed along the way:
+
+- **Binary parsing** — the old code located the body by string search, so `\r\n\r\n` inside a JPEG caused mis-slicing. Now only headers are scanned, Content-Length is enforced, and SOI/EOI are validated.
+- **Cache corruption** — the image reply reused the album buffer and could corrupt later text replies. It now sends independently.
+- **Memory** — cover cache reduced 160 KB → 24 KB; the image reply is no longer copied whole but sent as a 130-byte header plus the JPEG. Measured `amg_server.o` `.bss`: 53,392 B (mode 3, text only) vs 78,112 B with cover (+24,720 B).
+
+New offline sample `include/amg_test_cover.h` (32×32, 791 B JPEG). With `-LookupMode 3 -EnableCover` the image-ref slots point at this embedded JPEG — **no drive, no network** — isolating "ref slots → BIN request → image reply".
+
+> A subtle trap was found and fixed: mode 3 never wrote `cover_len`, so GCC proved the branch dead and removed the entire cover path and its buffers. The build looked successful while the artifact contained no cover code. Symbol checks now confirm `cover_buf`/`cover_head` are really present.
+
+**仍未验证（需真机）**：XMB 是否真的发出 BIN 请求、能否正确解码这张 JPEG；24 KB 上限下大封面是否够用；iTunes/mzstatic 域名在 VSH 裸线程里的可达性。
+
+Three artifacts:
+
+| Mode | File | Size |
+|---|---|---|
+| mode 3 + offline cover (default) | `ps3_cd_info_plugin_official.sprx` | 339,904 B |
+| mode 3 text only (control) | `ps3_cd_info_plugin_plain.sprx` | 338,168 B |
+| mode 0 + online cover | `ps3_cd_info_plugin_live_cover.sprx` | 344,384 B |
+
+Two subtle defects were also found by building:
+
+1. **Cover code silently optimised away** — mode 3 never wrote `cover_len`, so GCC proved the branch dead and removed the cover path and buffers. Now fixed and checked with symbol inspection.
+2. **Missing `strtoul`** — `compat_impl.c` only had `strtol`/`_Stoul`. Mode 3 linked by luck because `mb_query` was GC'd; enabling covers referenced `strtoul` in `amg_server.c` and the link failed with an undefined reference. Now implemented with unsigned accumulation (8 hex digits flip sign in 32-bit `long`) plus 4 host assertions.
+
+### Troubleshooting
+
+Logs: `/dev_hdd0/tmp/cd_plugin_debug.log` (single file: startup + runtime + trace).
+
+| Symptom | Meaning / fix |
+|---|---|
+| no log | plugin not loaded; check for leading `/` in `boot_plugins.txt` |
+| `plugin inert: no cdinfo_enable.txt` | create the persistent master switch |
+| `selftest skipped (opt-in)` | expected default; add `cdinfo_selftest` only to test writes |
+| `write primitive unavailable` | 904/905, PS3MAPI and native201 all failed; firmware untouched |
+| `patch disabled (no cdinfo_patch.txt)` | safe default; listener still running |
+| `port 8790 unavailable` | port taken; check other services or drop the LAN flag |
+| `no port constant` / `no host string` | x3_amgsdk not loaded or firmware mismatch |
+| console locks after inserting disc | patch landed before listener, or write primitive failed; delete `cdinfo_patch.txt` |
+| mode 3 display wrong | fixture validates byte structure only, not XMB decoding |
+| TLS handshake failure | path uses `SSL_VERIFY_NONE`; cellHttp cause not confirmed on hardware |
+
+### Modules
+
+| Module | Role |
+|---|---|
+| `src/main.c` | PRX entry; loader thread → worker; master switch and stage gating |
+| `src/amg_patch.c` | locate `x3_amgsdk` via PRX enumeration; rewrite port constant by instruction pattern and hostname by string match |
+| `src/amg_server.c` | listener on 8790, HTTP/BIN parsing, respond-first, single-thread serve loop |
+| `src/mem_write.c` | write-primitive tier probe (debug905 → PS3MAPI → native201) and self-test |
+| `src/toc_reader.c` | LV2 storage syscall + ATAPI READ TOC, MSF parsing, FreeDB discid |
+| `src/musicbrainz.c` | TLS client, DiscID lookup, JSON parsing, caches, rate limit, cover download |
+| `src/amg_response.c` | 30-slot album/image response builders (pure byte ops, host-testable) |
+| `src/compat_impl.c` | official-SDK compatibility runtime and zero-libc mapping |
+| `src/debug.c` | file logging and VSH-safe notification |
+| `tools/` | official build, signing, diagnostics and artifact handoff scripts |
+| `docs/`, `upstream/`, `ida_work/` | test records, upstream reference and RE material |
+
+### Credits
+
+- [simple-cd-info](https://codeberg.org/mohasi/ps3-dev) by mohasi — AMG format, slot experiments, and the data-only approach that works on HEN
+- [bucanero/ps3libraries](https://github.com/bucanero/ps3libraries) — polarssl/curl portlibs scripts
+- [RPCS3](https://github.com/RPCS3/rpcs3) — public key_vault and PS3 structure reference
+- [MusicBrainz](https://musicbrainz.org/) / [Cover Art Archive](https://coverartarchive.org/) / [gnudb](https://gnudb.org/) — open metadata and covers

@@ -1,15 +1,19 @@
+#ifndef HOST_TEST
+#include "official_compat.h"
+#endif
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 
 #ifndef HOST_TEST
-#include "ps3dk_compat.h"   /* PS3DK 原生 lv2syscallN */
-#include <ppu-lv2.h>
-#include <ppu-types.h>
-#include <lv2/syscalls.h>
+       /* lv2syscallN / return_to_user_prog */
+
+
+
 #endif
 
 #include "toc_reader.h"
+#include "safe_fmt.h"   /* 真机实证：本文件 snprintf 在 serve 线程死锁，见头注 */
 
 /*
  * 宿主机测试（-DHOST_TEST）只编译纯逻辑部分（toc_format_query /
@@ -18,7 +22,7 @@
 #ifndef HOST_TEST
 
 /*
- * PSL1GHT 的 lv2syscall 宏使用 GNU 的 asm 拼写；本项目以严格 C99
+ * lv2syscall 宏使用 GNU 的 asm 拼写；本项目以严格 C99
  * 编译，因此在展开这些宏时将它映射到同义的 __asm__。
  */
 #if defined(__STRICT_ANSI__)
@@ -60,8 +64,17 @@ typedef struct {
     uint32_t unknown;
 } __attribute__((packed)) Lv2AtapiCommand;
 
+/*
+ * 真机实证（2026-12-06）：两参调用返回 0x8001000D（NOT_YET_AVAILABLE）——
+ * fd 其实被当成了第二个参数（mode），真正的 fd 指针位置是垃圾。
+ * LV2 syscall 600 的真实原型（PS3HEN lv2/storage.h 注释
+ * `storage_open(0x101000000000006, 0, &device_handle, 0); // dev_bdvd`、
+ * IRISMAN rawseciso storage.h、Cobra 反编译三方一致）：
+ *   sys_storage_open(device_id, mode=0, *fd, flags=0)
+ */
 static s32 storage_open(uint64_t device_id, s32 *fd) {
-    lv2syscall2(SYSCALL_STORAGE_OPEN, device_id, (u64)(uintptr_t)fd);
+    lv2syscall4(SYSCALL_STORAGE_OPEN, device_id,
+                (u64)0, (u64)(uintptr_t)fd, (u64)0);
     return_to_user_prog(s32);
 }
 
@@ -185,13 +198,23 @@ static int parse_toc_response(const uint8_t *response, size_t response_size,
     return 0;
 }
 
+/* 真机实证（2026-12-05 M4 轮）：插碟后 sdkrequest 已到达（补丁链路通），
+ * 但 toc_read 笼统失败。本轮细分死点：分别记录 storage_open / ATAPI 命令 /
+ * 解析三步的返回值。非 0 返回值就是 LV2 错误码（如 0x80010009 = 无碟）。 */
+#ifndef HOST_TEST
+#include "debug.h"
+#endif
+
 int toc_read(CdromToc *toc) {
     /*
      * LV2 的 storage/ATAPI 缓冲区使用 128 字节对齐，避免在不同固件上
      * 因 DMA 对齐要求导致命令失败。
      */
-    uint8_t response[TOC_RESPONSE_SIZE] __attribute__((aligned(128)));
-    Lv2AtapiCommand command __attribute__((aligned(128)));
+    /* static（第七轮栈审计）：本帧 2192B，且 toc_read 处在
+     * handle_client→cache_refresh 深链上；只被 worker 单线程调用。
+     * 128 字节对齐对 static 同样生效。 */
+    static uint8_t response[TOC_RESPONSE_SIZE] __attribute__((aligned(128)));
+    static Lv2AtapiCommand command __attribute__((aligned(128)));
     s32 fd = -1;
     s32 result;
 
@@ -201,7 +224,11 @@ int toc_read(CdromToc *toc) {
     memset(&command, 0, sizeof(command));
 
     result = storage_open(BDVD_DEVICE_ID, &fd);
-    if (result != 0) return -1;
+    if (result != 0) {
+        debug_log(DEBUG_LEVEL_ERROR, "toc_read: storage_open rc=0x%x",
+                  (unsigned)result);
+        return -1;
+    }
 
     command.packet_length = ATAPI_COMMAND_PACKET_LENGTH;
     /*
@@ -222,9 +249,19 @@ int toc_read(CdromToc *toc) {
 
     result = storage_send_atapi(fd, &command, response);
     storage_close(fd);
-    if (result != 0) return -1;
+    if (result != 0) {
+        debug_log(DEBUG_LEVEL_ERROR, "toc_read: send_device_command rc=0x%x",
+                  (unsigned)result);
+        return -1;
+    }
 
-    return parse_toc_response(response, sizeof(response), toc);
+    result = parse_toc_response(response, sizeof(response), toc);
+    if (result != 0) {
+        debug_log(DEBUG_LEVEL_ERROR,
+                  "toc_read: parse failed head=%02x %02x %02x %02x",
+                  response[0], response[1], response[2], response[3]);
+    }
+    return result;
 }
 
 #endif /* !HOST_TEST */
@@ -242,7 +279,7 @@ int toc_format_query(const CdromToc *toc, char *out, size_t out_size) {
         return -1;
     }
 
-    written = snprintf(out, out_size, "%u+%u+%u",
+    written = safe_snprintf(out, out_size, "%u+%u+%u",
                        (unsigned int)toc->first_track,
                        (unsigned int)toc->last_track,
                        (unsigned int)toc->leadout);
@@ -259,7 +296,7 @@ int toc_format_query(const CdromToc *toc, char *out, size_t out_size) {
         }
 
         remaining = out_size - (size_t)written;
-        appended = snprintf(out + written, remaining, "+%u",
+        appended = safe_snprintf(out + written, remaining, "+%u",
                             (unsigned int)toc->tracks[track].offset);
         if (appended < 0 || (size_t)appended >= remaining) {
             out[0] = '\0';
@@ -303,5 +340,166 @@ uint32_t toc_calc_discid(const CdromToc *toc) {
 /* 格式化为8位hex字符串 */
 void toc_discid_str(const CdromToc *toc, char out[9]) {
     uint32_t id = toc_calc_discid(toc);
-    snprintf(out, 9, "%08x", id);
+    safe_snprintf(out, 9, "%08x", id);
+}
+
+/* ------------------------------------------------------------------ */
+/* MusicBrainz DiscID（对标 musicbrainz.org/doc/Disc_ID_Calculation）    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 内置 mini SHA-1（RFC 3174）。自包含、零依赖，真机与 HOST_TEST 通用。
+ * 不用 PolarSSL 的 sha1.h 是为了让这段纯逻辑在宿主机测试里也能跑——
+ * musicbrainz.c 的 TLS 链在 HOST_TEST 下整条被裁掉，toc_reader 不能依赖它。
+ */
+typedef struct {
+    uint32_t h[5];
+    uint8_t  block[64];
+    uint32_t used;
+    uint64_t total;
+} MiniSha1;
+
+static uint32_t ms1_rol(uint32_t v, int n)
+{
+    return (v << n) | (v >> (32 - n));
+}
+
+static void ms1_transform(MiniSha1 *s, const uint8_t *p)
+{
+    uint32_t w[80];
+    uint32_t a, b, c, d, e, t;
+    int i;
+
+    for (i = 0; i < 16; i++)
+        w[i] = ((uint32_t)p[i*4] << 24) | ((uint32_t)p[i*4+1] << 16) |
+               ((uint32_t)p[i*4+2] << 8) | (uint32_t)p[i*4+3];
+    for (i = 16; i < 80; i++)
+        w[i] = ms1_rol(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
+
+    a = s->h[0]; b = s->h[1]; c = s->h[2]; d = s->h[3]; e = s->h[4];
+    for (i = 0; i < 80; i++) {
+        uint32_t f;
+        uint32_t k;
+        if (i < 20)      { f = (b & c) | ((~b) & d);      k = 0x5A827999u; }
+        else if (i < 40) { f = b ^ c ^ d;                 k = 0x6ED9EBA1u; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+        else             { f = b ^ c ^ d;                 k = 0xCA62C1D6u; }
+        t = ms1_rol(a, 5) + f + e + k + w[i];
+        e = d; d = c; c = ms1_rol(b, 30); b = a; a = t;
+    }
+    s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d; s->h[4] += e;
+}
+
+static void ms1_init(MiniSha1 *s)
+{
+    s->h[0] = 0x67452301u; s->h[1] = 0xEFCDAB89u; s->h[2] = 0x98BADCFEu;
+    s->h[3] = 0x10325476u; s->h[4] = 0xC3D2E1F0u;
+    s->used = 0; s->total = 0;
+}
+
+static void ms1_update(MiniSha1 *s, const uint8_t *data, uint32_t len)
+{
+    s->total += len;
+    while (len) {
+        uint32_t n = 64 - s->used;
+        if (n > len) n = len;
+        memcpy(s->block + s->used, data, n);
+        s->used += n; data += n; len -= n;
+        if (s->used == 64) {
+            ms1_transform(s, s->block);
+            s->used = 0;
+        }
+    }
+}
+
+static void ms1_final(MiniSha1 *s, uint8_t digest[20])
+{
+    uint64_t bits = s->total * 8ULL;
+    uint8_t  pad = 0x80u;
+    uint8_t  tail[8];
+    int i;
+
+    ms1_update(s, &pad, 1);
+    pad = 0;
+    while (s->used != 56) ms1_update(s, &pad, 1);
+    for (i = 0; i < 8; i++) tail[i] = (uint8_t)(bits >> (56 - 8*i));
+    ms1_update(s, tail, 8);
+
+    for (i = 0; i < 5; i++) {
+        digest[i*4]   = (uint8_t)(s->h[i] >> 24);
+        digest[i*4+1] = (uint8_t)(s->h[i] >> 16);
+        digest[i*4+2] = (uint8_t)(s->h[i] >> 8);
+        digest[i*4+3] = (uint8_t)(s->h[i]);
+    }
+}
+
+/*
+ * MusicBrainz 变体 Base64：标准字母表的 + / 换成 . _，且不使用 = padding，
+ * 不足处用 '-' 补齐（libdiscid src/base64.c 的 rfc822_binary）。
+ * 20 字节输入 → 恰好 28 字符输出，无 padding 字符出现。
+ */
+static void mb_base64(const uint8_t *src, int srclen, char *dst)
+{
+    static const char v[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._";
+    int i, o = 0;
+    int remaining = srclen;
+
+    for (i = 0; remaining > 0; i += 3) {
+        uint8_t b0 = src[i];
+        uint8_t b1 = (remaining > 1) ? src[i+1] : 0;
+        uint8_t b2 = (remaining > 2) ? src[i+2] : 0;
+
+        dst[o++] = v[b0 >> 2];
+        dst[o++] = v[((b0 << 4) + (b1 >> 4)) & 0x3f];
+        dst[o++] = (remaining > 1) ? v[((b1 << 2) + (b2 >> 6)) & 0x3f] : '-';
+        dst[o++] = (remaining > 2) ? v[b2 & 0x3f] : '-';
+
+        remaining -= 3;
+        if (remaining < 0) remaining = 0;
+    }
+    dst[o] = '\0';
+}
+
+/* 把 v 写成 width 位大写 hex ASCII（文档要求 %02X/%08X 的大写形式）。
+ * 不用 safe_snprintf：它的 %x 只出小写，%X 在共享格式化器里未实现。 */
+static void mb_hex_upper(char *dst, uint32_t v, int width)
+{
+    static const char U[] = "0123456789ABCDEF";
+    char tmp[8];
+    int n = 0;
+    int i;
+
+    do { tmp[n++] = U[v & 0xf]; v >>= 4; } while (n < width);
+    for (i = 0; i < width; i++) dst[i] = (i < n) ? tmp[n - 1 - i] : '0';
+    dst[width] = '\0';
+}
+
+int toc_mb_discid(const CdromToc *toc, char out[29])
+{
+    MiniSha1 sha;
+    uint8_t digest[20];
+    char hex[16];
+    int i;
+
+    if (!toc || !out) return -1;
+
+    /* 文档算法：first(1B) + last(1B) + 100 个 4B 帧偏移（i=0..99）。
+     * FrameOffset[0] = leadout，[1..N] = 各轨偏移，其余补 0。
+     * 每项转大写 hex ASCII 后逐个喂给 SHA-1，共 2+2+100*8 = 804 字符。 */
+    ms1_init(&sha);
+    mb_hex_upper(hex, toc->first_track, 2);
+    ms1_update(&sha, (const uint8_t *)hex, 2);
+    mb_hex_upper(hex, toc->last_track, 2);
+    ms1_update(&sha, (const uint8_t *)hex, 2);
+
+    for (i = 0; i <= 99; i++) {
+        uint32_t off = (i == 0) ? toc->leadout
+                     : ((i <= toc->last_track) ? toc->tracks[i].offset : 0);
+        mb_hex_upper(hex, off, 8);
+        ms1_update(&sha, (const uint8_t *)hex, 8);
+    }
+    ms1_final(&sha, digest);
+    mb_base64(digest, 20, out);
+    return (int)strlen(out);
 }

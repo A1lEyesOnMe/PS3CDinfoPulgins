@@ -14,17 +14,17 @@
 /* 初始化调试系统 */
 void debug_init(int level);
 
-/* 弹出 XMB 通知 */
-void debug_notify(const char *format, ...);
-
-/* 弹出带图标的 XMB 通知 */
-void debug_notify_icon(const char *text, int icon_type);
-
-/* 只写日志（不弹通知）；弹通知请用 debug_notify，它内部会同时记日志 */
+/* 只写日志（通知功能已移除：VSH OPD 在裸线程下不安全） */
 void debug_log(int level, const char *format, ...);
 
-/* 原生追踪探针：用 sysLv2FsWrite 直接写 cd_plugin.log，不依赖 debug 初始化，
- * 可在 debug_init / net 初始化等早期阶段安全调用，用于定位 VSH 环境下的阻塞点。 */
+/* 缓冲模式：begin 后 debug_log 只进内存，flush 一次性落盘。
+ * 用于 VSH 持 FS 锁期间（缓存刷新）避免 sysLv2FsOpen 互锁死机。 */
+void debug_buffer_begin(void);
+void debug_buffer_flush(void);
+
+/* 原生追踪探针：用 sysLv2FsWrite 直接写 cd_plugin_debug.log，不依赖 debug 初始化，
+ * 可在 debug_init / net 初始化等早期阶段安全调用。
+ * r57：与 debug_log 写同一个文件（cd_plugin_debug.log），不再生成第二份日志。 */
 void debug_trace(const char *msg);
 
 /* 获取当前调试级别 */
@@ -33,11 +33,3 @@ int debug_get_level(void);
 /* 设置调试级别 */
 void debug_set_level(int level);
 
-/* 通知图标类型 */
-#define NOTIFY_ICON_INFO    0
-#define NOTIFY_ICON_CAUTION 1
-#define NOTIFY_ICON_FRIEND  2
-#define NOTIFY_ICON_SLIDE   3
-#define NOTIFY_ICON_TROPHY  4
-#define NOTIFY_ICON_PEN     5
-#define NOTIFY_ICON_FINGER  6

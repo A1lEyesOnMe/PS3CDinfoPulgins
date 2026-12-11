@@ -1,3 +1,6 @@
+#ifndef HOST_TEST
+#include "official_compat.h"
+#endif
 #include <string.h>
 #include <stdint.h>
 #include "amg_response.h"
@@ -78,11 +81,32 @@ static Field emitI16(Arena *a, uint16_t v)
     return f;
 }
 
+/*
+ * 32 位整数槽。槽 23 在 upstream（唯一真机跑通的实现）里发的是 emitI32，
+ * 本项目原先发 emitI16：宽度差一半，若固件按 u32 读就会吃掉后面 2 字节——
+ * 槽 24 缺席时那 2 字节恰好是 0（侥幸正确），一旦槽 24 被填成图像容器，
+ * 总时长会被读成 65536+X。宽度跟上游对齐，值仍可携带总时长。
+ */
+static Field emitI32(Arena *a, uint32_t v)
+{
+    unsigned char *p = reserveArena(a, 4);
+    if (!p) return emitEmpty();
+    putLe32(p, v);
+    Field f = { p, 4 };
+    return f;
+}
+
 /* 容器布局 = [1 字节字段数 N][ (N+1) 个小端 u32 偏移 ][ 字段数据 ]；
  * 字段 i 占据从容器起点算起的 [offset[i] .. offset[i+1]) 字节。
  */
 static Field emitContainer(Arena *a, const Field *fields, int n)
 {
+    /* 字段数必须非负：下面 putLe32(out + 1, ...) 无条件写 4 字节，
+     * 若 n < 0 会得到 header = 1 的"容器"，实际写入越过预留的 1 字节，
+     * 覆盖 arena 里后续内容，还会在响应里留下一个谎报的字段数。
+     * 这里统一夹紧，调用方不必重复判断。 */
+    if (n < 0) n = 0;
+
     int header = 1 + (n + 1) * 4;
     int dataLen = 0;
     for (int i = 0; i < n; i++) dataLen += fields[i].length;
@@ -162,17 +186,28 @@ int buildAmgImageResponse(const unsigned char *jpeg, int jpeg_len,
      * scratch，4KB 的 AMG_IMAGE_SCRATCH_SIZE 装不下真机 15~80KB 的封面，
      * 图像响应会恒构建失败。scratch 参数仅为不改变调用方签名而保留。
      */
-    const int fields = 30;
-    const int header = 1 + (fields + 1) * 4;   /* [count][31 个偏移] */
     const int data = jpeg_len + 1;             /* JPEG + 结尾 NUL */
-    const int total = header + data;
-    unsigned char *record;
+    const int total = AMG_IMAGE_HEADER_SIZE - 5 + data;
 
     (void)scratch;
     (void)scratchCap;
 
     if (!jpeg || jpeg_len <= 0 || jpeg[jpeg_len] != 0x00) return -1;
     if (5 + total > outCap) return -1;
+    if (buildAmgImageHeader(jpeg_len, out, outCap) != AMG_IMAGE_HEADER_SIZE) return -1;
+    memcpy(out + AMG_IMAGE_HEADER_SIZE, jpeg, (size_t)data);
+    return 5 + total;
+}
+
+int buildAmgImageHeader(int jpeg_len, unsigned char *out, int outCap)
+{
+    const int fields = 30;
+    const int header = 1 + (fields + 1) * 4;
+    const int data = jpeg_len + 1;
+    const int total = header + data;
+    unsigned char *record;
+
+    if (!out || jpeg_len <= 0 || outCap < AMG_IMAGE_HEADER_SIZE) return -1;
 
     out[0] = 'A';
     putLe32(out + 1, (uint32_t)total);
@@ -182,9 +217,7 @@ int buildAmgImageResponse(const unsigned char *jpeg, int jpeg_len,
     putLe32(record + 1, (uint32_t)header);              /* 偏移[0] */
     for (int i = 1; i <= fields; i++)                   /* 偏移[1..30] */
         putLe32(record + 1 + i * 4, (uint32_t)(header + data));
-
-    memcpy(record + header, jpeg, (size_t)data);
-    return 5 + total;
+    return AMG_IMAGE_HEADER_SIZE;
 }
 
 int buildAmgResponse(const AmgAlbum *album, unsigned char *scratch,
@@ -194,6 +227,10 @@ int buildAmgResponse(const AmgAlbum *album, unsigned char *scratch,
 
     int trackCount = album->trackCount;
     if (trackCount > AMG_MAX_TRACKS) trackCount = AMG_MAX_TRACKS;
+    if (trackCount < 0) trackCount = 0;
+    /* 契约补口：trackCount > 0 但 tracks 为 NULL 时原本直接解引用，实测 SIGSEGV。
+     * 空专辑按 0 轨处理，比让调用方自己去判更不容易踩到。 */
+    if (trackCount > 0 && !album->tracks) trackCount = 0;
 
     const char *albumArtist = album->albumArtist ? album->albumArtist : "";
     const char *albumTitle  = album->albumTitle  ? album->albumTitle  : "";
@@ -201,9 +238,9 @@ int buildAmgResponse(const AmgAlbum *album, unsigned char *scratch,
 
     /* 字段 15 = 一个组记录，包住轨道数组外加两个数字。
      * 第一个是本碟在套装中的碟号，显示为 XMB "Disc Number" 的前半；
- *     音频 CD 永远是单碟，所以是 1。第二个没有在任何界面显示过，而且
-     * 两者都不决定轨道列表大小——列表自带计数——以前在这里填轨道数
-     * 只会让 XMB 把碟显示成 "30 of 30"。
+     * 从 MusicBrainz media[].position 取（disc_number），未知时回退 1。
+     * 第二个没有在任何界面显示过，而且两者都不决定轨道列表大小——
+     * 列表自带计数——以前在这里填轨道数只会让 XMB 把碟显示成 "30 of 30"。
      */
     Field trackFields[AMG_MAX_TRACKS];
     for (int i = 0; i < trackCount; i++)
@@ -212,7 +249,9 @@ int buildAmgResponse(const AmgAlbum *album, unsigned char *scratch,
                                        ? album->tracks[i].artist : albumArtist,
                                    album->tracks[i].duration);
     Field trackList   = emitContainer(&a, trackFields, trackCount);
-    Field groupFields[3] = { trackList, emitI16(&a, 1),
+    uint16_t disc_no = (album->discNumber > 0 && album->discNumber < 65536)
+                           ? (uint16_t)album->discNumber : 1;
+    Field groupFields[3] = { trackList, emitI16(&a, disc_no),
                              emitI16(&a, (uint16_t)((album->totalDuration > 0 && album->totalDuration < 65535)
                                                         ? album->totalDuration : trackCount)) };
     Field group       = emitContainer(&a, groupFields, 3);
@@ -228,7 +267,7 @@ int buildAmgResponse(const AmgAlbum *album, unsigned char *scratch,
      */
     Field af[30];
     memset(af, 0, sizeof af);   /* 全零 Field 等价于 emitEmpty() */
-    static const int nulSlots[] = { 0, 2, 3, 5, 8, 12, 19, 20, 26, 27 };
+    static const int nulSlots[] = { 0, 2, 3, 5, 8, 12, 19, 20, 22, 26, 27 };
     for (unsigned k = 0; k < sizeof nulSlots / sizeof nulSlots[0]; k++)
         af[nulSlots[k]] = emitStr(&a, "");
     af[1]  = emitStr(&a, albumTitle);
@@ -236,17 +275,28 @@ int buildAmgResponse(const AmgAlbum *album, unsigned char *scratch,
     af[6]  = emitI16(&a, (uint16_t)trackCount);
     af[7]  = emitI16(&a, 1);
     af[9]  = emitStr(&a, albumGenre);
-    af[11] = emitI16(&a, 1);   /* 套装碟数：Disc Number 的后半 */
+    /* 槽 11 = 套装碟数（"Disc Number" 后半），从 MB media[] 长度取；
+     * 未知时回退 1（与 upstream 硬编码行为一致）。 */
+    af[11] = emitI16(&a, (album->discCount > 0 && album->discCount < 65536)
+                            ? (uint16_t)album->discCount : 1);
     af[15] = field15;
-    /* 槽位 22：发行日期。固件按固定偏移 0/5/8 读数字且无长度检查，所以
-     * 必须是完整的 "YYYY-MM-DD" 字符串（只给年份会解析出乱码的月/日）；
-     * 未知时缺省。
+    /* 槽位 22：发行日期。逆向实证（docs/AMG_RECORD_FORMAT.md）：22 与 1/4/9 同为
+     * **字符串槽**（sub_9EBC → sub_9DAC 拷成 NUL 副本），日期串与空串在格式上都合法。
+     * 但"按 0/5/8 解析年/月/日"的消费者没定位，显示效果零证据，所以默认只发空串
+     * （与 upstream 逐字节一致，它把 22 也放在 nulSlots）；第三阶段才开日期。
      */
+#if AMG_ENABLE_EXTRA_SLOTS
     if (album->releaseDate && album->releaseDate[0])
         af[22] = emitStr(&a, album->releaseDate);
-    /* 槽位 23：专辑总时长（秒，u16；ps3-cddb 在此发 optSecs） */
-    if (album->totalDuration > 0)
-        af[23] = emitI16(&a, (uint16_t)((album->totalDuration > 65535) ? 65535 : album->totalDuration));
+#endif
+    /* 槽位 23：同样是裸字节槽（sub_95CC 只给 ptr/len），解码器不约束宽度，
+     * u16/u32 语法都合法。upstream 恒发 u32 = 1，默认照抄；第三阶段才换总时长。 */
+#if AMG_ENABLE_EXTRA_SLOTS
+    af[23] = emitI32(&a, (album->totalDuration > 0 && album->totalDuration < 65536)
+                            ? (uint32_t)album->totalDuration : 1u);
+#else
+    af[23] = emitI32(&a, 1u);
+#endif
     af[28] = emitI16(&a, 0);
     af[29] = emitI16(&a, 7);
 

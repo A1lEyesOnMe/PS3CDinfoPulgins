@@ -1,18 +1,24 @@
-# 构建产物
+# ---- 构建产物（可从 src 重新生成；发布用的 SPRX 走 Release 附件）----
 build/
+*.o
+*.prx
 *.elf
-*.sprx
+*.i
+*.s
 
-# macOS
-.DS_Store
-**/.DS_Store
+# ---- 逆向工作目录（1.6 GB 解密固件与 IDA 数据库，不适合入库）----
+ida_work/
 
-# 编辑器
-.vscode/
-
-# 本地工具链源码包（CI 从 GitHub release 下载，不入库）
-tarballs/
+# ---- 第三方源码包（体积大，已解压的源码树在 portlibs/scripts 下）----
 portlibs/archives/
+portlibs/scripts/*.tgz
 
-# 主机侧测试
-tests/
+# ---- 编辑器/临时/备份 ----
+__pycache__/
+*.pyc
+*.bak
+*.bak2
+*~
+.vscode/*.log
+Thumbs.db
+.DS_Store

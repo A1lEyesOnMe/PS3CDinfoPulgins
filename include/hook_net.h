@@ -1,18 +1,5 @@
 #pragma once
 
-#include <stddef.h>
-
-/*
- * 自进程内存写原语（PS3MAPI SET_PROC_MEM / 原生 syscall 201 双档，
- * 每次写入都做读回校验）。amg_patch 用它改 x3_amgsdk 的 host 字符串与
- * 端口立即数——数据写，不碰任何 vsh 代码页。
- * 成功返回 0，两档都失败返回 -1。
- */
-int hook_mem_write(void *address, const void *data, size_t size);
-
-/* 最近一次成功写入用的档位：0=未知 1=PS3MAPI 2=native201 3=debug905 */
-int hook_mem_tier(void);
-
 /*
  * 初始化网络 hook：挂载 send / recv / netGetHostByName 三个 sys_net 入口。
  * send 拦截 CDDB 查询与 AMG BIN 请求（提取 discid/TOC 并起预取线程），
