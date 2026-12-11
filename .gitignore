@@ -22,3 +22,10 @@ __pycache__/
 .vscode/*.log
 Thumbs.db
 .DS_Store
+
+# ---- 仅本地保留、不进仓库的目录（2026-12-11 按要求从 GitHub 移除）----
+.vscode/
+docs/
+tests/
+tools/
+third_party/
